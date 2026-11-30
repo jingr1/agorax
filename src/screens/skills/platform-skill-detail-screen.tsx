@@ -36,6 +36,7 @@ type SkillDetail = {
     category: string
     content: string
     revisionId?: string
+    updatedAt?: number
     deploymentMode?: 'symlink' | 'copy'
     allowCopyFallback?: boolean
     files?: Array<PlatformSkillFile>
@@ -101,7 +102,8 @@ export function PlatformSkillDetailScreen({ skillId }: { skillId: string }) {
       fetchJson<SkillDetail>(
         `/api/platform-skills/${encodeURIComponent(skillId)}`,
       ),
-    refetchInterval: editing ? false : 5_000,
+    // Meta-only payload; poll slowly for deployment status.
+    refetchInterval: editing ? false : 30_000,
   })
 
   const agentsQuery = useQuery({
@@ -115,17 +117,40 @@ export function PlatformSkillDetailScreen({ skillId }: { skillId: string }) {
   })
 
   useEffect(() => {
+    setEditing(false)
+    setFiles([])
+    setContent('')
+  }, [skillId])
+
+  useEffect(() => {
     const skill = detailQuery.data?.skill
     if (!skill || editing) return
     setName(skill.name)
     setDescription(skill.description || '')
     setCategory(skill.category || '')
     setContent(skill.content || '')
-    setFiles(skill.files ?? [])
+    // Keep any lazily fetched file bodies across meta refetches.
+    setFiles((prev) => {
+      const next = skill.files ?? []
+      if (prev.length === 0) return next
+      const prevByPath = new Map(prev.map((file) => [file.path, file]))
+      return next.map((file) => {
+        const prior = prevByPath.get(file.path)
+        if (!file.content && prior?.content) {
+          return { ...file, content: prior.content }
+        }
+        return file
+      })
+    })
     setDeploymentMode(skill.deploymentMode ?? 'symlink')
     setAllowCopyFallback(skill.allowCopyFallback !== false)
-    setEditing(false)
-  }, [detailQuery.data?.skill])
+  }, [
+    detailQuery.data?.skill,
+    detailQuery.data?.skill?.id,
+    detailQuery.data?.skill?.revisionId,
+    detailQuery.data?.skill?.updatedAt,
+    editing,
+  ])
 
   const saveMutation = useMutation({
     mutationFn: () =>
@@ -381,8 +406,34 @@ export function PlatformSkillDetailScreen({ skillId }: { skillId: string }) {
                         size="sm"
                         variant="outline"
                         onClick={() => {
-                          setEditRevision(skill.revisionId ?? '')
-                          setEditing(true)
+                          void (async () => {
+                            try {
+                              const full = await fetchJson<SkillDetail>(
+                                `/api/platform-skills/${encodeURIComponent(skillId)}?includeFileContents=1`,
+                              )
+                              const next = full.skill
+                              setName(next.name)
+                              setDescription(next.description || '')
+                              setCategory(next.category || '')
+                              setContent(next.content || '')
+                              setFiles(next.files ?? [])
+                              setDeploymentMode(
+                                next.deploymentMode ?? 'symlink',
+                              )
+                              setAllowCopyFallback(
+                                next.allowCopyFallback !== false,
+                              )
+                              setEditRevision(next.revisionId ?? '')
+                              setEditing(true)
+                            } catch (error) {
+                              toast(
+                                error instanceof Error
+                                  ? error.message
+                                  : '加载文件失败',
+                                { type: 'error' },
+                              )
+                            }
+                          })()
                         }}
                       >
                         编辑
@@ -480,6 +531,22 @@ export function PlatformSkillDetailScreen({ skillId }: { skillId: string }) {
               editing={editing}
               onContentChange={setContent}
               onFilesChange={setFiles}
+              onNeedFileContent={
+                editing
+                  ? undefined
+                  : async (path) => {
+                      const payload = await fetchJson<{
+                        file: PlatformSkillFile
+                      }>(
+                        `/api/platform-skills/${encodeURIComponent(skillId)}?file=${encodeURIComponent(path)}`,
+                      )
+                      setFiles((prev) =>
+                        prev.map((entry) =>
+                          entry.path === path ? payload.file : entry,
+                        ),
+                      )
+                    }
+              }
             />
 
             <section className="rounded-2xl border border-primary-200 bg-primary-50/70 p-4 sm:p-5">

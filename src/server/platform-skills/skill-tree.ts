@@ -227,6 +227,88 @@ export function readSkillMarker(directory: string): SkillTreeMarker | null {
   }
 }
 
+/** Pre-v2 marker used on disk: literal JSON number `1` (optionally with whitespace). */
+export function isLegacyPlatformSkillMarker(raw: string): boolean {
+  const trimmed = raw.trim()
+  if (trimmed === '1') return true
+  try {
+    return JSON.parse(trimmed) === 1
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Rewrite a legacy `1` marker to v2 `{version, skillId, baseHash, executables}`
+ * from the current on-disk tree. Returns null when skipped (already v2 / not legacy).
+ */
+export function upgradeLegacySkillMarker(
+  directory: string,
+  skillId = path.basename(directory),
+): SkillTreeMarker | null {
+  const markerPath = path.join(directory, PLATFORM_MARKER)
+  let raw: string
+  try {
+    raw = fs.readFileSync(markerPath, 'utf8')
+  } catch {
+    return null
+  }
+  if (readSkillMarker(directory) || !isLegacyPlatformSkillMarker(raw)) return null
+  const tree = readSkillTree(directory)
+  const files = skillTreeFiles(tree)
+  const marker: SkillTreeMarker = {
+    version: 2,
+    skillId,
+    baseHash: hashSkillTree(tree),
+    executables: files
+      .filter((file) => file.executable)
+      .map((file) => file.path),
+  }
+  fs.writeFileSync(
+    markerPath,
+    JSON.stringify({
+      version: marker.version,
+      skillId: marker.skillId,
+      baseHash: marker.baseHash,
+      executables: marker.executables,
+    }),
+  )
+  return marker
+}
+
+export type LegacyMarkerUpgradeSummary = {
+  upgraded: Array<string>
+  skipped: Array<string>
+  failed: Array<{ directory: string; error: string }>
+}
+
+/** Scan `platform-skills/library` and upgrade every legacy `1` marker in place. */
+export function upgradeLegacySkillMarkersInLibrary(
+  libraryRoot: string,
+): LegacyMarkerUpgradeSummary {
+  const summary: LegacyMarkerUpgradeSummary = {
+    upgraded: [],
+    skipped: [],
+    failed: [],
+  }
+  if (!fs.existsSync(libraryRoot)) return summary
+  for (const entry of fs.readdirSync(libraryRoot, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue
+    const directory = path.join(libraryRoot, entry.name)
+    try {
+      if (upgradeLegacySkillMarker(directory, entry.name))
+        summary.upgraded.push(directory)
+      else summary.skipped.push(directory)
+    } catch (error) {
+      summary.failed.push({
+        directory,
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
+  }
+  return summary
+}
+
 export function recoverSkillTree(directory: string, skillId: string): void {
   const backup = `${directory}.agorax-backup`
   if (!fs.existsSync(backup)) return

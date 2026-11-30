@@ -143,7 +143,22 @@ function mapSkillRow(
 function listFilesForSkill(
   db: ReturnType<typeof openSqliteDatabase>,
   skillId: string,
+  options?: { includeContent?: boolean },
 ): Array<PlatformSkillFile> {
+  const includeContent = options?.includeContent !== false
+  if (!includeContent) {
+    return db
+      .prepare(
+        'SELECT path, encoding, executable FROM platform_skill_files WHERE skill_id = ? ORDER BY path',
+      )
+      .all(skillId)
+      .map((row) => ({
+        path: String(row.path),
+        content: '',
+        ...(row.encoding === 'base64' ? { encoding: 'base64' as const } : {}),
+        ...(row.executable ? { executable: true } : {}),
+      }))
+  }
   return db
     .prepare(
       'SELECT path, content, encoding, executable FROM platform_skill_files WHERE skill_id = ? ORDER BY path',
@@ -254,7 +269,12 @@ export function listPlatformSkills(input?: {
 
 export function getPlatformSkill(
   skillId: string,
-  input?: { dbPath?: string; includeFiles?: boolean },
+  input?: {
+    dbPath?: string
+    includeFiles?: boolean
+    /** When includeFiles, default true. Pass false for path metadata only. */
+    includeFileContents?: boolean
+  },
 ): PlatformSkill | null {
   const id = skillId.trim()
   if (!id) return null
@@ -266,8 +286,38 @@ export function getPlatformSkill(
     const files =
       input?.includeFiles === false
         ? undefined
-        : listFilesForSkill(db, String(row.id))
+        : listFilesForSkill(db, String(row.id), {
+            includeContent: input?.includeFileContents !== false,
+          })
     return mapSkillRow(row, files)
+  })
+}
+
+export function getPlatformSkillFile(
+  skillId: string,
+  filePath: string,
+  input?: { dbPath?: string },
+): PlatformSkillFile | null {
+  const id = skillId.trim()
+  const path = normalizeSkillFilePath(filePath)
+  if (!id || !path || path === 'SKILL.md') return null
+  return withDb(dbPath(input), true, (db) => {
+    const skill = db
+      .prepare('SELECT id FROM platform_skills WHERE id = ? OR name = ?')
+      .get(id, id)
+    if (!skill) return null
+    const row = db
+      .prepare(
+        'SELECT path, content, encoding, executable FROM platform_skill_files WHERE skill_id = ? AND path = ?',
+      )
+      .get(String(skill.id), path)
+    if (!row) return null
+    return {
+      path: String(row.path),
+      content: String(row.content ?? ''),
+      ...(row.encoding === 'base64' ? { encoding: 'base64' as const } : {}),
+      ...(row.executable ? { executable: true } : {}),
+    }
   })
 }
 

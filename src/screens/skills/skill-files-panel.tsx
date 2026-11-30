@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { HugeiconsIcon } from '@hugeicons/react'
 import {
   Add01Icon,
@@ -19,6 +19,8 @@ type Props = {
   editing: boolean
   onContentChange: (content: string) => void
   onFilesChange: (files: Array<PlatformSkillFile>) => void
+  /** Lazy-load file body when viewing (paths arrive without content). */
+  onNeedFileContent?: (path: string) => void | Promise<void>
 }
 
 export function SkillFilesPanel({
@@ -27,17 +29,38 @@ export function SkillFilesPanel({
   editing,
   onContentChange,
   onFilesChange,
+  onNeedFileContent,
 }: Props) {
   const [selected, setSelected] = useState('SKILL.md')
   const [mode, setMode] = useState('preview')
   const [newPath, setNewPath] = useState('')
   const [error, setError] = useState('')
+  const [loadingPath, setLoadingPath] = useState('')
+  const [fileFilter, setFileFilter] = useState('')
+  const [openDirs, setOpenDirs] = useState<Set<string>>(() => new Set())
   const allFiles: Array<PlatformSkillFile> = [
     { path: 'SKILL.md', content },
     ...files,
   ]
   const file = allFiles.find((entry) => entry.path === selected) ?? allFiles[0]
   const binary = file.encoding === 'base64'
+  const useFlatList = allFiles.length > 80
+  const selectFile = (path: string) => {
+    setSelected(path)
+  }
+  useEffect(() => {
+    if (!onNeedFileContent || selected === 'SKILL.md') return
+    const entry = files.find((item) => item.path === selected)
+    if (!entry || entry.content) return
+    let cancelled = false
+    setLoadingPath(selected)
+    void Promise.resolve(onNeedFileContent(selected)).finally(() => {
+      if (!cancelled) setLoadingPath('')
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [selected, files, onNeedFileContent])
   const folders = (prefix: string) => {
     const children = [
       ...new Set(
@@ -49,9 +72,23 @@ export function SkillFilesPanel({
     return children.map((name) => {
       const full = `${prefix}${name}`
       const leaf = allFiles.find((entry) => entry.path === full)
-      if (!leaf)
+      if (!leaf) {
+        const isOpen = openDirs.has(full)
         return (
-          <details key={full} open className="min-w-0">
+          <details
+            key={full}
+            open={isOpen}
+            className="min-w-0"
+            onToggle={(event) => {
+              const nextOpen = (event.currentTarget as HTMLDetailsElement).open
+              setOpenDirs((prev) => {
+                const copy = new Set(prev)
+                if (nextOpen) copy.add(full)
+                else copy.delete(full)
+                return copy
+              })
+            }}
+          >
             <summary className="cursor-pointer break-all rounded px-2 py-1.5 text-xs text-primary-600">
               <HugeiconsIcon
                 icon={Folder01Icon}
@@ -60,18 +97,21 @@ export function SkillFilesPanel({
               />
               {name}/
             </summary>
-            <div className="ml-3 border-l border-primary-200 pl-1">
-              {folders(`${full}/`)}
-            </div>
+            {isOpen ? (
+              <div className="ml-3 border-l border-primary-200 pl-1">
+                {folders(`${full}/`)}
+              </div>
+            ) : null}
           </details>
         )
+      }
       return (
         <button
           key={full}
           type="button"
           title={full}
           aria-current={file.path === full ? 'true' : undefined}
-          onClick={() => setSelected(full)}
+          onClick={() => selectFile(full)}
           className={`flex w-full min-w-0 items-start gap-1.5 rounded px-2 py-1.5 text-left text-xs hover:bg-primary-100 ${file.path === full ? 'bg-primary-100 font-medium text-ink' : 'text-primary-500'}`}
         >
           <HugeiconsIcon icon={File01Icon} size={14} className="shrink-0" />
@@ -80,6 +120,16 @@ export function SkillFilesPanel({
       )
     })
   }
+  const filterNeedle = fileFilter.trim().toLowerCase()
+  const flatFiles = useFlatList
+    ? allFiles
+        .filter((entry) =>
+          filterNeedle
+            ? entry.path.toLowerCase().includes(filterNeedle)
+            : true,
+        )
+        .slice(0, filterNeedle ? 200 : 80)
+    : []
   const addFile = () => {
     const relative = newPath.trim().replace(/\\/g, '/')
     if (
@@ -152,7 +202,43 @@ export function SkillFilesPanel({
           aria-label="技能文件目录"
           className="max-h-56 min-w-0 overflow-auto border-b border-primary-200 p-2 md:max-h-[38rem] md:border-r md:border-b-0"
         >
-          {folders('')}
+          {useFlatList ? (
+            <div className="space-y-2">
+              <Input
+                value={fileFilter}
+                onChange={(event) => setFileFilter(event.target.value)}
+                aria-label="过滤文件"
+                placeholder="过滤文件路径…"
+                className="h-8 text-xs"
+              />
+              <div className="space-y-0.5">
+                {flatFiles.map((entry) => (
+                  <button
+                    key={entry.path}
+                    type="button"
+                    title={entry.path}
+                    aria-current={file.path === entry.path ? 'true' : undefined}
+                    onClick={() => selectFile(entry.path)}
+                    className={`flex w-full min-w-0 items-start gap-1.5 rounded px-2 py-1.5 text-left text-xs hover:bg-primary-100 ${file.path === entry.path ? 'bg-primary-100 font-medium text-ink' : 'text-primary-500'}`}
+                  >
+                    <HugeiconsIcon
+                      icon={File01Icon}
+                      size={14}
+                      className="shrink-0"
+                    />
+                    <span className="break-all">{entry.path}</span>
+                  </button>
+                ))}
+                {!filterNeedle && allFiles.length > flatFiles.length ? (
+                  <p className="px-2 py-1 text-[11px] text-primary-400">
+                    显示前 {flatFiles.length} / {allFiles.length}，输入过滤查看更多
+                  </p>
+                ) : null}
+              </div>
+            </div>
+          ) : (
+            folders('')
+          )}
         </nav>
         <div className="min-w-0">
           <div className="flex min-h-11 flex-wrap items-center justify-between gap-2 border-b border-primary-200 px-3 py-2">
@@ -192,7 +278,9 @@ export function SkillFilesPanel({
               )}
             </div>
           </div>
-          {binary ? (
+          {loadingPath === file.path ? (
+            <div className="min-h-64 p-4 text-sm text-primary-500">加载中…</div>
+          ) : binary ? (
             <div className="min-h-64 p-4 text-sm text-primary-500">
               二进制附件
             </div>

@@ -199,7 +199,7 @@ async function maybeSummarizeRoomInner(
         })
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error)
-    if (msg.includes('Title already in use')) {
+    if (/already in use|invalid_title/i.test(msg)) {
       session = client
         ? await client.createSession({
             title: `Summary for room ${roomId} ${Date.now()}`,

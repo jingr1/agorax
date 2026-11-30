@@ -16,25 +16,49 @@ import {
   isIgnoredSkillRelativePath,
   loadSkillIgnorePatterns,
 } from './skill-ignore'
-import { skillWorkingDirectory } from './deployment-tree'
+import {
+  isOwnedSkillLink,
+  skillWorkingDirectory,
+} from './deployment-tree'
 import { reconcilePlatformSkill } from './reconcile'
 import { platformSkillTarget } from './runtime-target'
 
 const SKILL_PACKAGE_LIMIT_RE =
   /exceeds file or size limits|Skill package is too large|too large/i
 
+/** Failures that will not heal by waiting — must not fallback-requeue forever. */
+const PERMANENT_SKILL_SYNC_ERROR_RE =
+  /Central skill directory ownership is unknown|Skill deployment identity mismatch|Pending recovery has an unknown owner|Pending recovery link has an unknown owner|Pending recovery conflicts with (?:an external path|local files)|Pending backup contains unpublished edits/i
+
 function isSkillPackageLimitError(message: string): boolean {
   return SKILL_PACKAGE_LIMIT_RE.test(message)
 }
 
+export function isPermanentSkillSyncError(message: string): boolean {
+  return (
+    isSkillPackageLimitError(message) ||
+    PERMANENT_SKILL_SYNC_ERROR_RE.test(message)
+  )
+}
+
 export const SKILL_SYNC_DEBOUNCE_MS = 500
 export const SKILL_SYNC_FALLBACK_MS = 30_000
-export const SKILL_SYNC_IDLE_GAP_MS = 50
+/** Layout / watcher repair poll — keep well above debounce; fallback still covers missed events. */
+export const SKILL_SYNC_REFRESH_MS = 15_000
+/**
+ * Gap between idle reconciles. Too small and boot/fallback fingerprint walks
+ * monopolize the Vite event loop — Skills detail clicks hang until the queue
+ * drains (see oversized package walks in the UI log).
+ */
+export const SKILL_SYNC_IDLE_GAP_MS = 150
+/** Wait before the deferred first-pass reconcile so HTTP stays responsive. */
+export const SKILL_SYNC_BOOT_CATCHUP_MS = 1_500
 
 type WatchDirectory = (
   directory: string,
   changed: (filename?: string) => void,
   failed: (error: unknown) => void,
+  options?: { recursive?: boolean },
 ) => { close: () => void }
 
 type SkillWatchTarget = {
@@ -42,14 +66,21 @@ type SkillWatchTarget = {
   directories: Array<string>
 }
 
+type ResolvedWatchRoot = { root: string; recursive: boolean }
+
 function watchDirectory(
   directory: string,
   changed: (filename?: string) => void,
   failed: (error: unknown) => void,
+  options?: { recursive?: boolean },
 ) {
   const watcher = fs.watch(
     directory,
-    { recursive: true, persistent: false, encoding: 'utf8' },
+    {
+      recursive: options?.recursive !== false,
+      persistent: false,
+      encoding: 'utf8',
+    },
     (_event, filename) => changed(filename ?? undefined),
   )
   watcher.on('error', failed)
@@ -190,7 +221,20 @@ function fingerprintForSkill(
   ])
 }
 
-function watchAncestor(directory: string): string {
+/**
+ * Prefer the skill package directory itself (recursive, small tree).
+ * Only when it is missing, watch the parent non-recursively for creation —
+ * never recursive-watch a shared skills/ root (that fans out to tens of
+ * thousands of inotify watches across every sibling package).
+ */
+export function resolveSkillWatchRoot(directory: string): ResolvedWatchRoot {
+  try {
+    if (fs.existsSync(directory) && fs.lstatSync(directory).isDirectory()) {
+      return { root: path.resolve(directory), recursive: true }
+    }
+  } catch {
+    /* fall through to parent */
+  }
   let ancestor = path.dirname(directory)
   while (!fs.existsSync(ancestor) || !fs.lstatSync(ancestor).isDirectory()) {
     const parent = path.dirname(ancestor)
@@ -198,7 +242,7 @@ function watchAncestor(directory: string): string {
       throw new Error('No accessible skill watch directory')
     ancestor = parent
   }
-  return ancestor
+  return { root: path.resolve(ancestor), recursive: false }
 }
 
 function watchIdentity(directory: string): string {
@@ -214,14 +258,19 @@ export function createPlatformSkillSync(input?: {
   watchDirectory?: WatchDirectory
   debounceMs?: number
   fallbackMs?: number
+  refreshMs?: number
   idleGapMs?: number
+  bootCatchupMs?: number
 }) {
   const observations = new Map<
     string,
     { fingerprint: string; applied?: string }
   >()
   const pending = new Map<string, ReturnType<typeof setTimeout>>()
-  const watchers = new Map<string, { close: () => void; identity: string }>()
+  const watchers = new Map<
+    string,
+    { close: () => void; identity: string; recursive: boolean }
+  >()
   const failedRoots = new Map<string, number>()
   const layouts = new Map<string, string>()
   const warned = new Map<string, string>()
@@ -233,12 +282,29 @@ export function createPlatformSkillSync(input?: {
   let fallbackTimer: ReturnType<typeof setInterval> | undefined
   let idleTimer: ReturnType<typeof setTimeout> | undefined
   let bootTimer: ReturnType<typeof setTimeout> | undefined
+  let bootCatchupTimer: ReturnType<typeof setTimeout> | undefined
   let running = false
   const warn = (error: unknown, key = '') => {
     const message = error instanceof Error ? error.message : String(error)
     if (key && warned.get(key) === message) return
     if (key) warned.set(key, message)
     console.warn('[platform-skills] watcher/sync:', message)
+  }
+
+  const settleObservation = (skillId: string, fingerprint: string) => {
+    observations.set(skillId, { fingerprint, applied: fingerprint })
+  }
+
+  const currentFingerprint = (skillId: string): string => {
+    const directories =
+      targets.get(skillId) ??
+      loadWatchTargets().get(skillId)?.directories ??
+      []
+    const revisionId =
+      revisions.get(skillId) ??
+      getPlatformSkill(skillId)?.revisionId ??
+      ''
+    return fingerprintForSkill(skillId, directories, revisionId)
   }
 
   const enqueue = (
@@ -255,9 +321,12 @@ export function createPlatformSkillSync(input?: {
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
         warn(error, skillId)
-        // Oversized / unreadable packages will not heal on retry — skip requeue.
-        if (!isSkillPackageLimitError(message))
-          enqueue(skillId, input?.fallbackMs ?? SKILL_SYNC_FALLBACK_MS)
+        // Permanent failures will not heal on retry — settle and skip requeue.
+        if (isPermanentSkillSyncError(message)) {
+          settleObservation(skillId, currentFingerprint(skillId))
+          return
+        }
+        enqueue(skillId, input?.fallbackMs ?? SKILL_SYNC_FALLBACK_MS)
       }
     }, delay)
     next.unref()
@@ -274,7 +343,10 @@ export function createPlatformSkillSync(input?: {
       try {
         if (!checkSkill(skillId)) enqueue(skillId, 100)
       } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
         warn(error, skillId)
+        if (isPermanentSkillSyncError(message))
+          settleObservation(skillId, currentFingerprint(skillId))
       }
       pumpIdle()
     }, input?.idleGapMs ?? SKILL_SYNC_IDLE_GAP_MS)
@@ -306,7 +378,7 @@ export function createPlatformSkillSync(input?: {
     // External or unmanaged trees that still exceed limits after skill-ignore:
     // mark settled and stop retrying. Runtime assets can remain on disk.
     if (isSkillPackageLimitError(fingerprint)) {
-      observations.set(skillId, { fingerprint, applied: fingerprint })
+      settleObservation(skillId, fingerprint)
       warn(
         `Skipping sync for oversized skill package (add ${SKILL_IGNORE_FILE} for fixed codegen trees such as references/generated/**): ${skillId}`,
         skillId,
@@ -320,18 +392,42 @@ export function createPlatformSkillSync(input?: {
       return false
     }
     if (previous.applied === fingerprint) return true
-    const results = reconcilePlatformSkill(skillId)
+    let results: ReturnType<typeof reconcilePlatformSkill>
+    try {
+      results = reconcilePlatformSkill(skillId)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      warn(error, skillId)
+      if (isPermanentSkillSyncError(message)) {
+        settleObservation(skillId, fingerprint)
+        return true
+      }
+      throw error
+    }
     const after = fingerprintForSkill(
       skillId,
       targets.get(skillId) ?? directories,
       revisions.get(skillId) ?? revisionId,
     )
     if (isSkillPackageLimitError(after)) {
-      observations.set(skillId, { fingerprint: after, applied: after })
+      settleObservation(skillId, after)
       warn(
         `Skipping sync for oversized skill package (add ${SKILL_IGNORE_FILE} for fixed codegen trees such as references/generated/**): ${skillId}`,
         skillId,
       )
+      return true
+    }
+    const permanentMessage = [
+      ...new Set(
+        results
+          .filter((result) => result.status === 'error')
+          .map((result) => result.message)
+          .filter((entry): entry is string => Boolean(entry)),
+      ),
+    ].find((message) => isPermanentSkillSyncError(message))
+    if (permanentMessage) {
+      settleObservation(skillId, after)
+      warn(permanentMessage, skillId)
       return true
     }
     const settled = after === fingerprint
@@ -351,12 +447,7 @@ export function createPlatformSkillSync(input?: {
             .filter((entry): entry is string => Boolean(entry)),
         ),
       ].join('; ')
-      if (message) {
-        warn(message, skillId)
-        if (isSkillPackageLimitError(message)) {
-          observations.set(skillId, { fingerprint: after, applied: after })
-        }
-      }
+      if (message) warn(message, skillId)
     }
     return true
   }
@@ -380,13 +471,20 @@ export function createPlatformSkillSync(input?: {
     const snapshot = loadWatchTargets()
     const next = new Map<string, Array<string>>()
     const nextRevisions = new Map<string, string>()
-    const roots = new Set<string>()
+    const roots = new Map<string, boolean>()
     for (const [skillId, target] of snapshot) {
       next.set(skillId, target.directories)
       nextRevisions.set(skillId, target.revisionId)
       for (const directory of target.directories) {
         try {
-          roots.add(watchAncestor(directory))
+          // Symlink deployments into the library working copy are already
+          // covered by watching skillWorkingDirectory(skillId).
+          if (isOwnedSkillLink(directory, skillId)) continue
+          const resolved = resolveSkillWatchRoot(directory)
+          roots.set(
+            resolved.root,
+            Boolean(roots.get(resolved.root)) || resolved.recursive,
+          )
         } catch (error) {
           warn(error)
         }
@@ -400,20 +498,32 @@ export function createPlatformSkillSync(input?: {
       ])
       const layoutChanged = layouts.get(skillId) !== layout
       layouts.set(skillId, layout)
-      if (mode === 'boot' || mode === 'fallback') scheduleIdle(skillId)
-      else if (layoutChanged) enqueue(skillId)
+      // boot: watchers only — do not fingerprint/reconcile hundreds of skills
+      // on the critical path (blocks Skills detail GET on the Vite thread).
+      // fallback: only catch skills never settled in this process.
+      // layout changes / watch events still enqueue immediately.
+      if (mode === 'fallback') {
+        if (!observations.has(skillId)) scheduleIdle(skillId)
+      } else if (mode !== 'boot' && layoutChanged) {
+        enqueue(skillId)
+      }
     }
     targets = next
     revisions = nextRevisions
     for (const skillId of layouts.keys())
       if (!targets.has(skillId)) layouts.delete(skillId)
     for (const [root, watcher] of watchers) {
-      if (!roots.has(root) || watcher.identity !== watchIdentity(root)) {
+      const wantRecursive = roots.get(root)
+      if (
+        wantRecursive === undefined ||
+        watcher.identity !== watchIdentity(root) ||
+        watcher.recursive !== wantRecursive
+      ) {
         watcher.close()
         watchers.delete(root)
       }
     }
-    for (const root of roots) {
+    for (const [root, recursive] of roots) {
       const failedAt = failedRoots.get(root)
       if (
         watchers.has(root) ||
@@ -446,10 +556,12 @@ export function createPlatformSkillSync(input?: {
             failedRoots.set(root, Date.now())
             warn(error)
           },
+          { recursive },
         )
         watchers.set(root, {
           close: () => watcher.close(),
           identity: watchIdentity(root),
+          recursive,
         })
         failedRoots.delete(root)
       } catch (error) {
@@ -473,6 +585,15 @@ export function createPlatformSkillSync(input?: {
             `[platform-skills] pruned ${removed} excluded catalog attachment(s)`,
           )
         refresh('boot')
+        // Staggered first reconcile after UI can answer Skills detail GETs.
+        bootCatchupTimer = setTimeout(() => {
+          bootCatchupTimer = undefined
+          if (!running) return
+          for (const skillId of targets.keys()) {
+            if (!observations.has(skillId)) scheduleIdle(skillId)
+          }
+        }, input?.bootCatchupMs ?? SKILL_SYNC_BOOT_CATCHUP_MS)
+        bootCatchupTimer.unref()
       } catch (error) {
         warn(error)
       }
@@ -484,7 +605,7 @@ export function createPlatformSkillSync(input?: {
       } catch (error) {
         warn(error)
       }
-    }, 3_000)
+    }, input?.refreshMs ?? SKILL_SYNC_REFRESH_MS)
     fallbackTimer = setInterval(() => {
       try {
         refresh('fallback')
@@ -499,12 +620,14 @@ export function createPlatformSkillSync(input?: {
   const stop = () => {
     running = false
     if (bootTimer) clearTimeout(bootTimer)
+    if (bootCatchupTimer) clearTimeout(bootCatchupTimer)
     if (refreshTimer) clearInterval(refreshTimer)
     if (fallbackTimer) clearInterval(fallbackTimer)
     if (idleTimer) clearTimeout(idleTimer)
     for (const timer of pending.values()) clearTimeout(timer)
     for (const watcher of watchers.values()) watcher.close()
     bootTimer = undefined
+    bootCatchupTimer = undefined
     refreshTimer = undefined
     fallbackTimer = undefined
     idleTimer = undefined

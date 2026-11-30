@@ -372,7 +372,7 @@ export async function getOrCreateSession(
     return { sessionId, existed: false, profile }
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error)
-    if (msg.includes('Title already in use')) {
+    if (/already in use|invalid_title/i.test(msg)) {
       const fallbackTitle = `${title} ${Date.now()}`
       const session = client
         ? await client.createSession({ title: fallbackTitle })

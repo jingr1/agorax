@@ -14,6 +14,7 @@ export {
   createPlatformSkill,
   deletePlatformSkill,
   getPlatformSkill,
+  getPlatformSkillFile,
   listAgentSkillBindings,
   listComposerSkillsForAgent,
   listEnabledSkillsWithContent,

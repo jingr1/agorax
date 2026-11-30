@@ -2,7 +2,7 @@
  * Platform skills catalog list — filters + rows only.
  * Detail / edit / delete live on `/skills/$skillId`.
  */
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { Link, useNavigate } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { HugeiconsIcon } from '@hugeicons/react'
@@ -81,6 +81,11 @@ export function PlatformSkillsScreen() {
   const [sort, setSort] = useState<'name' | 'category'>('name')
   const [filterAgentId, setFilterAgentId] = useState<string>('all')
   const [createOpen, setCreateOpen] = useState(false)
+
+  // Warm the detail chunk so the first click is not blocked on Vite transform.
+  useEffect(() => {
+    void import('./platform-skill-detail-screen')
+  }, [])
 
   const skillsQuery = useQuery({
     queryKey: ['platform-skills'],
@@ -298,6 +303,7 @@ export function PlatformSkillsScreen() {
                     <Link
                       to="/skills/$skillId"
                       params={{ skillId: skill.id }}
+                      preload="intent"
                       className="min-w-0 flex-1 text-left"
                     >
                       <div className="flex flex-wrap items-center gap-2">

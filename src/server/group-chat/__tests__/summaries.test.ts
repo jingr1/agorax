@@ -250,4 +250,25 @@ describe('maybeSummarizeRoom persistence', () => {
     expect(saved).toBeNull()
     expect(getLatestSummary(roomId, { dbPath })).toBeNull()
   })
+
+  it('falls back to a timestamped title on Hermes duplicate-title error', async () => {
+    const duplicateError = new Error(
+      `Hermes Agent API POST /api/sessions: 400 {"error":{"message":"Title 'Summary for room ${roomId}' is already in use by session api_1788931877_8193536f","type":"invalid_request_error","param":null,"code":"invalid_title"}}`,
+    )
+    createSession
+      .mockRejectedValueOnce(duplicateError)
+      .mockResolvedValueOnce({ id: 'sum_sess_fallback' })
+    sendChat.mockResolvedValue({
+      messages: [
+        { role: 'assistant', content: 'Fallback summary after title collision.' },
+      ],
+    })
+
+    const saved = await maybeSummarizeRoom(roomId, { dbPath })
+    expect(saved?.content).toBe('Fallback summary after title collision.')
+    expect(createSession).toHaveBeenCalledTimes(2)
+    expect(String(createSession.mock.calls[1]![0].title)).toMatch(
+      /^Summary for room .* \d{13}$/,
+    )
+  })
 })

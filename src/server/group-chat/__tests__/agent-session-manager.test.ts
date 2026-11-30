@@ -234,6 +234,25 @@ describe('agent-session-manager', () => {
     expect(client.createSession.mock.calls.length).toBeGreaterThan(createCalls)
   })
 
+  it('falls back to a timestamped title on Hermes duplicate-title error', async () => {
+    const mod = await import('../agent-session-manager')
+    const member = makeMember('researcher')
+    const client = mockClient('researcher')
+    const title = mod.groupSessionTitle('room-dup', 'dev')
+    client.createSession.mockRejectedValueOnce(
+      new Error(
+        `Hermes Agent API POST /api/sessions: 400 {"error":{"message":"Title '${title}' is already in use by session api_1788931877_8193536f","type":"invalid_request_error","param":null,"code":"invalid_title"}}`,
+      ),
+    )
+    const createCalls = client.createSession.mock.calls.length
+    const result = await mod.getOrCreateSession('room-dup', member, { dbPath })
+    expect(result.existed).toBe(false)
+    expect(client.createSession.mock.calls.length).toBe(createCalls + 2)
+    expect(String(client.createSession.mock.calls[1]![0].title)).toMatch(
+      /^Group: room-dup:dev \d{13}$/,
+    )
+  })
+
   it('retires sessions that persist a model even when has_model_config is false', async () => {
     const mod = await import('../agent-session-manager')
     const member = makeMember('architect')

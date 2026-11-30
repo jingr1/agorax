@@ -3,9 +3,14 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
+  PLATFORM_MARKER,
   hashSkillTree,
+  isLegacyPlatformSkillMarker,
   normalizeSkillFilePath,
+  readSkillMarker,
   readSkillTree,
+  upgradeLegacySkillMarker,
+  upgradeLegacySkillMarkersInLibrary,
   writeSkillTree,
 } from './skill-tree'
 
@@ -154,5 +159,34 @@ describe('portable skill package', () => {
     expect(hashSkillTree({ content: 'a\r\n' })).not.toBe(
       hashSkillTree({ content: 'a\n' }),
     )
+  })
+
+  it('upgrades legacy literal-1 markers to v2 ownership markers', () => {
+    expect(isLegacyPlatformSkillMarker('1\n')).toBe(true)
+    expect(isLegacyPlatformSkillMarker('{"version":2}')).toBe(false)
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'skill-tree-'))
+    roots.push(root)
+    const library = path.join(root, 'library')
+    const skillId = 'skill_legacy_demo'
+    const skillDir = path.join(library, skillId)
+    fs.mkdirSync(skillDir, { recursive: true })
+    fs.writeFileSync(path.join(skillDir, 'SKILL.md'), '# Legacy\n')
+    fs.writeFileSync(path.join(skillDir, PLATFORM_MARKER), '1\n')
+    const v2Dir = path.join(library, 'skill_already_v2')
+    writeSkillTree(v2Dir, 'skill_already_v2', { content: '# V2\n' })
+
+    const upgraded = upgradeLegacySkillMarker(skillDir)
+    expect(upgraded).toMatchObject({ version: 2, skillId })
+    expect(readSkillMarker(skillDir)?.baseHash).toBe(
+      hashSkillTree(readSkillTree(skillDir)),
+    )
+    expect(upgradeLegacySkillMarker(skillDir)).toBeNull()
+
+    const summary = upgradeLegacySkillMarkersInLibrary(library)
+    expect(summary.upgraded).toEqual([])
+    expect(summary.skipped).toEqual(
+      expect.arrayContaining([skillDir, v2Dir]),
+    )
+    expect(summary.failed).toEqual([])
   })
 })

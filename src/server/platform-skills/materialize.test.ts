@@ -16,10 +16,15 @@ import { listSkillDeployments } from './sync-state'
 import {
   checkPlatformSkillChanges,
   createPlatformSkillSync,
+  isPermanentSkillSyncError,
   stopPlatformSkillSync,
 } from './sync-loop'
-import { resolveSkillDeployment } from './reconcile'
+import {
+  reconcilePlatformSkill,
+  resolveSkillDeployment,
+} from './reconcile'
 import { scanSkillsRoot } from './scan-skill-fs'
+import { PLATFORM_MARKER } from './skill-tree'
 import { skillWorkingDirectory } from './deployment-tree'
 import type * as CollabDb from '../collab-db'
 
@@ -420,13 +425,16 @@ describe('platform skill deployment', () => {
         listeners.set(root, changed)
         return { close }
       },
+      // Keep boot catch-up out of the debounce window under test.
+      bootCatchupMs: 60_000,
+      fallbackMs: 60_000,
     })
     stopServices.push(service.stop)
     service.start()
     await vi.advanceTimersByTimeAsync(1_000)
     const central = skillWorkingDirectory(skill.id)
-    const notify = () =>
-      listeners.get(path.dirname(central))?.(path.join(skill.id, 'SKILL.md'))
+    // Watch roots are the skill package itself (recursive), not the parent library.
+    const notify = () => listeners.get(path.resolve(central))?.('SKILL.md')
     fs.writeFileSync(path.join(central, 'SKILL.md'), 'partial')
     notify()
     await vi.advanceTimersByTimeAsync(400)
@@ -487,7 +495,11 @@ describe('platform skill deployment', () => {
     const skill = createPlatformSkill({ name: 'replaced-watch', content: 'original' })
     addAgentSkills('alpha', [skill.id])
     materializeHermesAgentSkills('alpha')
-    const service = createPlatformSkillSync({ watchDirectory: () => ({ close: () => undefined }), fallbackMs: 60_000 })
+    const service = createPlatformSkillSync({
+      watchDirectory: () => ({ close: () => undefined }),
+      fallbackMs: 60_000,
+      refreshMs: 1_000,
+    })
     stopServices.push(service.stop)
     service.start()
     await vi.advanceTimersByTimeAsync(1_000)
@@ -517,6 +529,131 @@ describe('platform skill deployment', () => {
       message: 'Existing directory is not managed by Agorax',
     })
     expect(fs.existsSync(path.join(category, 'DESCRIPTION.md'))).toBe(true)
+  })
+
+  it('classifies legacy central ownership as a permanent sync error', () => {
+    expect(
+      isPermanentSkillSyncError(
+        'Central skill directory ownership is unknown',
+      ),
+    ).toBe(true)
+    expect(isPermanentSkillSyncError('temporary network blip')).toBe(false)
+  })
+
+  it('defers boot reconcile so the event loop can serve Skills detail GETs', async () => {
+    vi.useFakeTimers()
+    const skill = createPlatformSkill({ name: 'boot-defer', content: 'body' })
+    addAgentSkills('alpha', [skill.id])
+    materializeHermesAgentSkills('alpha')
+    const count = () =>
+      Number(
+        withPlatformSkillDb(
+          (db) =>
+            db
+              .prepare('SELECT COUNT(*) AS count FROM skill_sync_operations')
+              .get()?.count,
+        ),
+      )
+    const before = count()
+    const service = createPlatformSkillSync({
+      watchDirectory: () => ({ close: () => undefined }),
+      bootCatchupMs: 2_000,
+      idleGapMs: 50,
+      fallbackMs: 60_000,
+    })
+    stopServices.push(service.stop)
+    service.start()
+    await vi.advanceTimersByTimeAsync(500)
+    // Watchers are up, but the staggered catch-up has not started yet.
+    expect(count()).toBe(before)
+    await vi.advanceTimersByTimeAsync(2_500)
+    expect(count()).toBeGreaterThan(before)
+  })
+
+  it('watches an existing skill package recursively and missing ones at the parent only', async () => {
+    const { resolveSkillWatchRoot } = await import('./sync-loop')
+    const skill = createPlatformSkill({ name: 'watch-root', content: 'body' })
+    addAgentSkills('alpha', [skill.id])
+    materializeHermesAgentSkills('alpha')
+    const central = skillWorkingDirectory(skill.id)
+    expect(resolveSkillWatchRoot(central)).toEqual({
+      root: path.resolve(central),
+      recursive: true,
+    })
+    const missing = path.join(state.root, 'alpha', 'skills', 'not-created-yet')
+    fs.mkdirSync(path.dirname(missing), { recursive: true })
+    expect(resolveSkillWatchRoot(missing)).toEqual({
+      root: path.resolve(path.dirname(missing)),
+      recursive: false,
+    })
+  })
+
+  it('returns a soft error for legacy central markers instead of throwing', () => {
+    const skill = createPlatformSkill({
+      name: 'legacy-marker',
+      content: 'catalog',
+    })
+    const central = skillWorkingDirectory(skill.id)
+    fs.mkdirSync(central, { recursive: true })
+    fs.writeFileSync(path.join(central, 'SKILL.md'), 'catalog')
+    // Pre-v2 marker used on disk today: literal `1`, not {version:2,...}.
+    fs.writeFileSync(path.join(central, PLATFORM_MARKER), '1\n')
+    addAgentSkills('alpha', [skill.id])
+    expect(reconcilePlatformSkill(skill.id)).toEqual([
+      expect.objectContaining({
+        agentId: '@library',
+        skillId: skill.id,
+        status: 'error',
+        message: 'Central skill directory ownership is unknown',
+      }),
+    ])
+  })
+
+  it('settles legacy ownership failures without fallback requeue storms', async () => {
+    vi.useFakeTimers()
+    const skill = createPlatformSkill({
+      name: 'legacy-stable',
+      content: 'catalog',
+    })
+    const central = skillWorkingDirectory(skill.id)
+    fs.mkdirSync(central, { recursive: true })
+    fs.writeFileSync(path.join(central, 'SKILL.md'), 'catalog')
+    fs.writeFileSync(path.join(central, PLATFORM_MARKER), '1\n')
+    addAgentSkills('alpha', [skill.id])
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const service = createPlatformSkillSync({
+      watchDirectory: () => ({ close: () => undefined }),
+      debounceMs: 20,
+      fallbackMs: 1_000,
+      idleGapMs: 20,
+    })
+    stopServices.push(() => {
+      service.stop()
+      warn.mockRestore()
+    })
+    service.start()
+    await vi.advanceTimersByTimeAsync(500)
+    checkPlatformSkillChanges()
+    const count = () =>
+      Number(
+        withPlatformSkillDb(
+          (db) =>
+            db
+              .prepare('SELECT COUNT(*) AS count FROM skill_sync_operations')
+              .get()?.count,
+        ),
+      )
+    await vi.advanceTimersByTimeAsync(5_000)
+    checkPlatformSkillChanges()
+    // Discovering the permanent error may take 1–2 reconciles; afterwards
+    // fallback ticks must not keep inserting skill_sync_operations rows.
+    expect(count()).toBeGreaterThan(0)
+    expect(count()).toBeLessThanOrEqual(2)
+    const stable = count()
+    await vi.advanceTimersByTimeAsync(5_000)
+    checkPlatformSkillChanges()
+    checkPlatformSkillChanges()
+    expect(count()).toBe(stable)
   })
 
   it('settles foreign links without fallback requeue storms', async () => {

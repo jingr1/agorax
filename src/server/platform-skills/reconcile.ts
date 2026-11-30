@@ -127,8 +127,13 @@ function reconcileSkillCopies(skillId: string): Array<SkillDeploymentResult> {
   recoverSkillTree(central, skill.id)
   if (skillPathExists(central)) {
     const marker = readSkillMarker(central)
-    if (marker?.skillId !== skill.id)
-      throw new Error('Central skill directory ownership is unknown')
+    // Legacy markers (e.g. literal `1`) and foreign trees parse as null.
+    // Treat as a soft error so sync-loop can settle instead of throw-retry.
+    if (marker?.skillId !== skill.id) {
+      centralResult.status = 'error'
+      centralResult.message = 'Central skill directory ownership is unknown'
+      return [centralResult]
+    }
     const tree = readSkillTree(central)
     centralResult.hash = hashSkillTree(tree)
     observed.push({ result: centralResult, tree, base: marker.baseHash })

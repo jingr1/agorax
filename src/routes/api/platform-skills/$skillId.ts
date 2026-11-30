@@ -5,6 +5,7 @@ import { requireJsonContentType } from '../../../server/rate-limit'
 import {
   deletePlatformSkill,
   getPlatformSkill,
+  getPlatformSkillFile,
   listSkillAgentBindings,
   materializeHermesAgentSkills,
   updatePlatformSkill,
@@ -65,7 +66,30 @@ export const Route = createFileRoute('/api/platform-skills/$skillId')({
           return json({ error: 'Unauthorized' }, { status: 401 })
         }
         const skillId = typeof params.skillId === 'string' ? params.skillId : ''
-        const skill = getPlatformSkill(skillId, { includeFiles: true })
+        const url = new URL(request.url)
+        const filePath = url.searchParams.get('file')
+        if (filePath) {
+          if (!getPlatformSkill(skillId, { includeFiles: false })) {
+            return json({ error: 'Skill not found' }, { status: 404 })
+          }
+          try {
+            const file = getPlatformSkillFile(skillId, filePath)
+            if (!file) {
+              return json({ error: 'File not found' }, { status: 404 })
+            }
+            return json({ file })
+          } catch (error) {
+            const message =
+              error instanceof Error ? error.message : 'Invalid file path'
+            return json({ error: message }, { status: 400 })
+          }
+        }
+        const includeFileContents =
+          url.searchParams.get('includeFileContents') === '1'
+        const skill = getPlatformSkill(skillId, {
+          includeFiles: true,
+          includeFileContents,
+        })
         if (!skill) {
           return json({ error: 'Skill not found' }, { status: 404 })
         }
@@ -76,6 +100,7 @@ export const Route = createFileRoute('/api/platform-skills/$skillId')({
           agents,
           deployments: listSkillDeployments(skill.id),
           revisions: listSkillRevisions(skill.id),
+          filesContentOmitted: !includeFileContents,
         })
       },
       PATCH: async ({ request, params }) => {
