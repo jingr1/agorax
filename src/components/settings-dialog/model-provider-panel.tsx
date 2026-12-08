@@ -1292,7 +1292,8 @@ export function ModelProviderPanel({
             API keys
           </p>
           <p className={cn("mb-2 text-[11px]", mutedClass)}>
-            API keys are global and stored in ~/.hermes/.env
+            API keys are stored in default ~/.hermes/.env via Catalog, then
+            copied into a profile .env when that profile selects the provider.
           </p>
           <div className="space-y-1.5">
             {cards
@@ -1333,8 +1334,66 @@ export function ModelProviderPanel({
                       <Button
                         size="sm"
                         onClick={() => {
-                          if (keyInput)
-                            void saveGlobal({ env: { [key]: keyInput } })
+                          if (!keyInput) {
+                            setEditingKey(null)
+                            setKeyInput('')
+                            return
+                          }
+                          if (onSaveBuiltinKey) {
+                            void (async () => {
+                              setSaving(true)
+                              try {
+                                const message = await onSaveBuiltinKey(
+                                  p.id,
+                                  key,
+                                  keyInput,
+                                )
+                                setMsg(message || 'Key saved')
+                                await refreshKeys()
+                                setTimeout(() => setMsg(null), 3000)
+                              } catch {
+                                setMsg('Failed to save')
+                              }
+                              setSaving(false)
+                            })()
+                          } else {
+                            // Fallback: Catalog upsert-key (default .env only).
+                            void (async () => {
+                              setSaving(true)
+                              try {
+                                const res = await fetch(
+                                  '/api/profiles/provider-catalog',
+                                  {
+                                    method: 'POST',
+                                    headers: {
+                                      'Content-Type': 'application/json',
+                                    },
+                                    body: JSON.stringify({
+                                      action: 'upsert-key',
+                                      id: p.id,
+                                      name: key,
+                                      value: keyInput,
+                                    }),
+                                  },
+                                )
+                                const data = (await res.json()) as {
+                                  message?: string
+                                  error?: string
+                                }
+                                if (!res.ok) {
+                                  throw new Error(
+                                    data.error || `Save failed (${res.status})`,
+                                  )
+                                }
+                                setMsg(data.message || 'Key saved')
+                                await refreshKeys()
+                                setTimeout(() => setMsg(null), 3000)
+                              } catch {
+                                setMsg('Failed to save')
+                              }
+                              setSaving(false)
+                            })()
+                          }
                           setEditingKey(null)
                           setKeyInput('')
                         }}

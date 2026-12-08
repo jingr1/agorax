@@ -14,10 +14,16 @@ Hermes 内置 provider（如 `deepseek`、`anthropic`、`openrouter`）在 **her
 
 ## 两类 Provider
 
-| 类型        | 示例                            | Workspace 写入 config.yaml               | 写入 .env                |
-| ----------- | ------------------------------- | ---------------------------------------- | ------------------------ |
-| **Builtin** | deepseek, anthropic, openrouter | ❌ 不写 `providers.<id>`                 | ✅ `DEEPSEEK_API_KEY` 等 |
-| **Custom**  | acme, 自建网关                | ✅ `providers.<id>` + `custom_providers` | ✅ 对应 key_env          |
+| 类型        | 示例                            | Workspace 写入 config.yaml               | 写入 .env                                                         |
+| ----------- | ------------------------------- | ---------------------------------------- | ----------------------------------------------------------------- |
+| **Builtin** | deepseek, anthropic, openrouter | ❌ 不写 `providers.<id>`                 | ✅ Catalog 只写 default `~/.hermes/.env`；profile 选中后再物化 |
+| **Custom**  | acme, 自建网关                  | ✅ `providers.<id>` + `custom_providers` | ✅ 同上（Catalog → default；选中后复制到 profile `.env`）       |
+
+### Key 写入合同
+
+1. **唯一写入口：** Catalog（`upsertCatalogKey` / `upsertCatalogProvider` + `key_value`）。
+2. **Catalog 落盘：** 只写 **default** `~/.hermes/.env`（不广播到所有 profile）。
+3. **Profile 物化：** 某 profile 选择某个 provider 时（`/api/profiles/update`、`update-all-model-provider`、hermes-config `set-default-model` / legacy model patch），把该 provider 的 key 从 default `.env` **复制**到该 profile 的 `.env`。
 
 ### Builtin 最小运行时配置
 
@@ -29,7 +35,10 @@ model:
 ```
 
 ```bash
-# ~/.hermes/profiles/<name>/.env
+# Catalog 写入：~/.hermes/.env
+DEEPSEEK_API_KEY=sk-...
+
+# 该 profile 选择 deepseek 后物化：~/.hermes/profiles/<name>/.env
 DEEPSEEK_API_KEY=sk-...
 ```
 
@@ -57,8 +66,9 @@ custom_providers:
 | ---------------------------------------------- | ------------------------------------------------------------------ |
 | `BUILTIN_PROVIDER_PRESETS`                     | Catalog UI 元数据（name、key_env、展示用 models）                  |
 | `provider-catalog.json`                        | 记录已配置的 catalog 条目与 key 状态                               |
-| `upsertCatalogKey(builtin)`                    | 写 `.env` + catalog JSON；**不**写 `providers:`                    |
-| `upsertCatalogProvider(custom)`                | 写 catalog + 同步所有 profile 的 `providers:` / `custom_providers` |
+| `upsertCatalogKey(builtin)`                    | 写 **default** `.env` + catalog JSON；**不**写 `providers:`；**不**广播到其它 profile |
+| `upsertCatalogProvider(custom)`                | 写 catalog + 同步所有 profile 的 `providers:` / `custom_providers`；可选 `key_value` → default `.env` |
+| `materializeCatalogProviderKeyToProfile`       | profile 选中 provider 时，把 default `.env` 里的 key 复制到该 profile `.env` |
 | `pruneRedundantBuiltinProvidersFromProfiles()` | 清理历史遗留的冗余 `providers.<builtin>` 块                        |
 
 ### 何时保留 `providers.<builtin>`

@@ -5,6 +5,7 @@ import {
   updateProfileConfig,
   updateProfileModelProvider,
 } from '../../../server/profiles-browser'
+import { materializeCatalogProviderKeyToProfile } from '../../../server/provider-catalog'
 import { requireJsonContentType } from '../../../server/rate-limit'
 
 export const Route = createFileRoute('/api/profiles/update')({
@@ -26,10 +27,15 @@ export const Route = createFileRoute('/api/profiles/update')({
           const providerId = body.providerId?.trim() || ''
           const modelId = body.modelId?.trim() || ''
           if (providerId && modelId) {
+            const name = body.name || ''
             const profile = updateProfileModelProvider(
-              body.name || '',
+              name,
               providerId,
               modelId,
+            )
+            materializeCatalogProviderKeyToProfile(
+              name || profile.name || 'default',
+              providerId,
             )
             return json({ ok: true, profile })
           }

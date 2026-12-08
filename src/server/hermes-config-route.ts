@@ -17,6 +17,12 @@ import {
   stringifyEnv,
 } from './hermes-config-store'
 import {
+  clearCatalogKey,
+  isProviderCatalogEnvKey,
+  materializeCatalogProviderKeyToProfile,
+  upsertCatalogKey,
+} from './provider-catalog'
+import {
   ensureDiscovery,
   getDiscoveredModels,
   getDiscoveryStatus,
@@ -26,8 +32,9 @@ type AuthResult = Response | true
 
 const ACTION_MESSAGES: Record<string, string> = {
   'set-default-model': 'Default model updated.',
-  'set-api-key': 'API key saved.',
-  'remove-api-key': 'API key removed.',
+  'set-api-key':
+    'API key saved to default .env (materialized when a profile selects this provider).',
+  'remove-api-key': 'API key removed from default .env.',
   'set-custom-provider': 'Custom provider saved.',
   'remove-custom-provider': 'Custom provider removed.',
 }
@@ -248,7 +255,28 @@ export async function handleHermesConfigPatch({
         { status: 400 },
       )
     }
+    // Provider API keys only go through Catalog → default ~/.hermes/.env.
+    if (parsed.data.action === 'set-api-key') {
+      upsertCatalogKey(parsed.data.envKey, parsed.data.value)
+      return Response.json({
+        ok: true,
+        message: ACTION_MESSAGES['set-api-key'],
+      })
+    }
+    if (parsed.data.action === 'remove-api-key') {
+      clearCatalogKey(parsed.data.envKey)
+      return Response.json({
+        ok: true,
+        message: ACTION_MESSAGES['remove-api-key'],
+      })
+    }
     const result = applyHermesConfigPatch(paths, parsed.data)
+    if (parsed.data.action === 'set-default-model') {
+      materializeCatalogProviderKeyToProfile(
+        profile ?? 'default',
+        parsed.data.providerId,
+      )
+    }
     return Response.json({
       ...result,
       message: ACTION_MESSAGES[parsed.data.action],
@@ -265,11 +293,47 @@ export async function handleHermesConfigPatch({
 
   if (legacy.data.config)
     applyLegacyConfigBody(paths.configPath, legacy.data.config)
-  if (legacy.data.env) applyLegacyEnvBody(paths.envPath, legacy.data.env)
+
+  // Split legacy env: catalog API keys → default via Catalog; other vars stay
+  // on the requested profile path (ports, non-secret flags, etc.).
+  let catalogKeysTouched = false
+  if (legacy.data.env) {
+    const localEnv: Record<string, string | null> = {}
+    for (const [key, value] of Object.entries(legacy.data.env)) {
+      if (isProviderCatalogEnvKey(key)) {
+        catalogKeysTouched = true
+        if (value === '' || value === null) clearCatalogKey(key)
+        else upsertCatalogKey(key, value)
+        continue
+      }
+      localEnv[key] = value
+    }
+    if (Object.keys(localEnv).length > 0) {
+      applyLegacyEnvBody(paths.envPath, localEnv)
+    }
+  }
+
+  if (legacy.data.config) {
+    const model = legacy.data.config.model
+    const modelRec =
+      model && typeof model === 'object' && !Array.isArray(model)
+        ? (model as Record<string, unknown>)
+        : null
+    const providerId =
+      (typeof modelRec?.provider === 'string' && modelRec.provider.trim()) ||
+      (typeof legacy.data.config.provider === 'string' &&
+        legacy.data.config.provider.trim()) ||
+      ''
+    if (providerId) {
+      materializeCatalogProviderKeyToProfile(profile ?? 'default', providerId)
+    }
+  }
 
   return Response.json({
     ok: true,
-    message: LEGACY_SAVE_MESSAGE,
+    message: catalogKeysTouched
+      ? 'Saved. Provider API keys go to default .env (materialized on profile select).'
+      : LEGACY_SAVE_MESSAGE,
     profile: profile ?? 'default',
   })
 }

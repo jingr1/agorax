@@ -10,6 +10,7 @@ import {
   readProfileProviderSelection,
   removeCatalogProvider,
   updateProfileFallback,
+  materializeCatalogProviderKeyToProfile,
   upsertCatalogKey,
   upsertCatalogProvider,
   __resetProviderCatalogCacheForTests,
@@ -149,7 +150,7 @@ describe('provider catalog', () => {
     ).toBe(true)
   })
 
-  it('writes a catalog key to every unique .env without duplicating symlinks', () => {
+  it('writes a catalog key only to default .env', () => {
     seedProfiles()
     upsertCatalogKey('ACME_API_KEY', 'shared-acme')
     const rootEnv = fs.readFileSync(
@@ -161,8 +162,38 @@ describe('provider catalog', () => {
       'utf-8',
     )
     expect(rootEnv).toContain('ACME_API_KEY=shared-acme')
-    expect(developerEnv).toContain('ACME_API_KEY=shared-acme')
+    expect(developerEnv).not.toContain('ACME_API_KEY=shared-acme')
+    expect(developerEnv).toContain('ACME_API_KEY=dev-secret-value')
     expect(rootEnv).toContain('ACME_API_KEY_PRIMARY=vpel-secret-value')
+  })
+
+  it('materializes a catalog key into a profile .env on select', () => {
+    seedProfiles()
+    upsertCatalogKey('DEEPSEEK_API_KEY', 'ds-secret', 'deepseek')
+    const before = fs.readFileSync(
+      path.join(tempHome, '.hermes', 'profiles', 'developer', '.env'),
+      'utf-8',
+    )
+    expect(before).not.toContain('DEEPSEEK_API_KEY=')
+
+    const result = materializeCatalogProviderKeyToProfile(
+      'developer',
+      'deepseek',
+    )
+    expect(result).toEqual({ written: true, keyEnv: 'DEEPSEEK_API_KEY' })
+    const after = fs.readFileSync(
+      path.join(tempHome, '.hermes', 'profiles', 'developer', '.env'),
+      'utf-8',
+    )
+    expect(after).toContain('DEEPSEEK_API_KEY=ds-secret')
+    // Idempotent when already present.
+    expect(
+      materializeCatalogProviderKeyToProfile('developer', 'deepseek'),
+    ).toEqual({ written: false, keyEnv: 'DEEPSEEK_API_KEY' })
+    // default is the catalog source — no second write.
+    expect(
+      materializeCatalogProviderKeyToProfile('default', 'deepseek'),
+    ).toEqual({ written: false, keyEnv: 'DEEPSEEK_API_KEY' })
   })
 
   it('saves builtin API keys to env only and does not seed providers.<id>', () => {

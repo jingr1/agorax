@@ -277,23 +277,36 @@ export function AgoraxOnboarding() {
 
     try {
       const prov = PROVIDERS.find((p) => p.id === selectedProvider)
-      const body: Record<string, unknown> = {
-        config: { model: { provider: selectedProvider } },
+
+      // Catalog is the only key-write path (default ~/.hermes/.env).
+      if (prov?.envKey && apiKey) {
+        const keyRes = await fetch('/api/profiles/provider-catalog', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'upsert-key',
+            id: selectedProvider,
+            name: prov.envKey,
+            value: apiKey,
+          }),
+        })
+        if (!keyRes.ok) throw new Error(`Save key failed: ${keyRes.status}`)
       }
 
-      if (prov?.envKey && apiKey) {
-        body.env = { [prov.envKey]: apiKey }
+      const config: Record<string, unknown> = {
+        model: { provider: selectedProvider },
       }
       if (baseUrl) {
-        body.config = {
-          model: { provider: selectedProvider, base_url: baseUrl },
+        config.model = {
+          provider: selectedProvider,
+          base_url: baseUrl,
         }
       }
 
       const res = await fetch('/api/hermes-config', {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
+        body: JSON.stringify({ config }),
       })
       if (!res.ok) throw new Error(`Save failed: ${res.status}`)
 

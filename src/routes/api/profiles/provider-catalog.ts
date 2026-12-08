@@ -87,8 +87,8 @@ export const Route = createFileRoute('/api/profiles/provider-catalog')({
               ok: true,
               catalog,
               message: builtin
-                ? 'API key saved to all profile .env files.'
-                : 'API key saved to all profiles.',
+                ? 'API key saved to default .env (materialized when a profile selects this provider).'
+                : 'API key saved to default .env (materialized when a profile selects this provider).',
             })
           }
           if (action === 'remove-provider') {
@@ -99,8 +99,8 @@ export const Route = createFileRoute('/api/profiles/provider-catalog')({
               ok: true,
               catalog,
               message: builtin
-                ? `Cleared ${id} API key from all profiles.`
-                : `Removed provider ${id} from all profiles.`,
+                ? `Cleared ${id} API key from default .env.`
+                : `Removed provider ${id} from catalog / profiles; unused key cleared from default .env.`,
             })
           }
           if (action === 'select-fallback') {

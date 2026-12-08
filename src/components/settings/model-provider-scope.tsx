@@ -123,7 +123,7 @@ export function ModelProviderScopePanel({
     return (
       <SettingsSection
         title="Shared providers"
-        description="URL, keys, and OAuth — reused by every agent."
+        description="URL, keys, and OAuth live in Catalog (default .env). Keys copy into a profile when it selects that provider."
         icon={CloudIcon}
       >
         <ModelProviderPanel

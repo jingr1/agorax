@@ -267,32 +267,6 @@ function defaultEnvPath(): string {
   return path.join(resolveProfileHermesHome(CATALOG_SOURCE_PROFILE), '.env')
 }
 
-function uniqueEnvPaths(createMissing = false): Array<string> {
-  const seen = new Set<string>()
-  const paths: Array<string> = []
-  for (const profile of listProfiles()) {
-    const envPath = path.join(resolveProfileHermesHome(profile.name), '.env')
-    if (!fs.existsSync(envPath)) {
-      if (!createMissing) continue
-      if (seen.has(envPath)) continue
-      seen.add(envPath)
-      paths.push(envPath)
-      continue
-    }
-    try {
-      const resolved = fs.realpathSync(envPath)
-      if (seen.has(resolved)) continue
-      seen.add(resolved)
-      paths.push(resolved)
-    } catch {
-      if (seen.has(envPath)) continue
-      seen.add(envPath)
-      paths.push(envPath)
-    }
-  }
-  return paths
-}
-
 function readEnvMap(envPath: string): Record<string, string> {
   try {
     return parseEnvFile(fs.readFileSync(envPath, 'utf-8'))
@@ -306,6 +280,12 @@ function lookupKeyValue(name: string): string {
   return readEnvMap(defaultEnvPath())[name] || ''
 }
 
+function normalizeCatalogProviderId(providerId: string): string {
+  const id = providerId.trim()
+  if (id.startsWith('custom:')) return id.slice('custom:'.length).trim()
+  return id
+}
+
 /**
  * Resolve a catalog provider's real base URL and API key, server-side only.
  * Callers (e.g. the Claude Code settings bridge) can copy these into another
@@ -314,7 +294,7 @@ function lookupKeyValue(name: string): string {
 export function getCatalogProviderCredential(
   providerId: string,
 ): { baseUrl: string; apiKey: string; keyEnv: string } | null {
-  const id = providerId.trim()
+  const id = normalizeCatalogProviderId(providerId)
   if (!id) return null
   const entry = mergeCatalog().providers.find((item) => item.id === id)
   const preset = BUILTIN_PROVIDER_PRESETS[id]
@@ -325,26 +305,57 @@ export function getCatalogProviderCredential(
   return { baseUrl, apiKey, keyEnv }
 }
 
-function writeKeyToAllEnvs(name: string, value: string): void {
+/** Catalog keys live only in default `~/.hermes/.env`. */
+function writeKeyToDefaultEnv(name: string, value: string): void {
   const secret = value.trim()
-  if (!name.trim() || !secret) return
-  for (const envPath of uniqueEnvPaths(true)) {
-    const current = readEnvMap(envPath)
-    current[name.trim()] = secret
-    fs.mkdirSync(path.dirname(envPath), { recursive: true })
-    fs.writeFileSync(envPath, stringifyEnv(current), 'utf-8')
-  }
+  const key = name.trim()
+  if (!key || !secret) return
+  const envPath = defaultEnvPath()
+  const current = readEnvMap(envPath)
+  current[key] = secret
+  fs.mkdirSync(path.dirname(envPath), { recursive: true })
+  fs.writeFileSync(envPath, stringifyEnv(current), 'utf-8')
 }
 
-function removeKeyFromAllEnvs(name: string): void {
+function removeKeyFromDefaultEnv(name: string): void {
   const trimmed = name.trim()
   if (!trimmed) return
-  for (const envPath of uniqueEnvPaths()) {
-    const current = readEnvMap(envPath)
-    if (!(trimmed in current)) continue
-    delete current[trimmed]
-    fs.writeFileSync(envPath, stringifyEnv(current), 'utf-8')
+  const envPath = defaultEnvPath()
+  const current = readEnvMap(envPath)
+  if (!(trimmed in current)) return
+  delete current[trimmed]
+  fs.writeFileSync(envPath, stringifyEnv(current), 'utf-8')
+}
+
+/**
+ * Copy a catalog provider's API key from default `.env` into a named profile
+ * `.env` when that profile selects the provider. No-op when default has no key
+ * or the profile already has the same value.
+ */
+export function materializeCatalogProviderKeyToProfile(
+  profileName: string,
+  providerId: string,
+): { written: boolean; keyEnv: string } {
+  const profile = (profileName || '').trim() || CATALOG_SOURCE_PROFILE
+  const cred = getCatalogProviderCredential(providerId)
+  const keyEnv = cred?.keyEnv?.trim() || ''
+  const apiKey = cred?.apiKey?.trim() || ''
+  if (!keyEnv || !apiKey) return { written: false, keyEnv }
+  if (profile === CATALOG_SOURCE_PROFILE || profile === 'default') {
+    return { written: false, keyEnv }
   }
+  const envPath = path.join(resolveProfileHermesHome(profile), '.env')
+  const current = readEnvMap(envPath)
+  if (current[keyEnv] === apiKey) return { written: false, keyEnv }
+  current[keyEnv] = apiKey
+  fs.mkdirSync(path.dirname(envPath), { recursive: true })
+  fs.writeFileSync(envPath, stringifyEnv(current), { encoding: 'utf-8', mode: 0o600 })
+  return { written: true, keyEnv }
+}
+
+/** True when an env var name looks like a provider API key / token. */
+export function isProviderCatalogEnvKey(name: string): boolean {
+  return isCatalogEnvKey(name)
 }
 
 function collectKeyEnvRefs(excludeProviderId?: string): Set<string> {
@@ -721,7 +732,7 @@ export function removeCatalogProvider(providerId: string): ProviderCatalog {
   })
 
   if (keyEnv && !collectKeyEnvRefs(id).has(keyEnv)) {
-    removeKeyFromAllEnvs(keyEnv)
+    removeKeyFromDefaultEnv(keyEnv)
   }
 
   providerCatalogCache = undefined
@@ -744,7 +755,7 @@ export function upsertCatalogProvider(input: {
     if (!isCatalogEnvKey(next.key_env)) {
       throw new Error('Only API key / token env names can be stored')
     }
-    writeKeyToAllEnvs(next.key_env, input.key_value)
+    writeKeyToDefaultEnv(next.key_env, input.key_value)
   }
   providerCatalogCache = undefined
   return getProviderCatalog()
@@ -762,12 +773,24 @@ export function upsertCatalogKey(
       'Only API key / token env names can be added to the catalog',
     )
   }
-  writeKeyToAllEnvs(trimmed, value)
+  writeKeyToDefaultEnv(trimmed, value)
   const builtinId = resolveBuiltinProviderId(trimmed, providerId)
   if (builtinId) {
     const next = mergeProviderCatalogEntry({ id: builtinId, key_env: trimmed })
     syncProviderToAllProfiles(next)
   }
+  providerCatalogCache = undefined
+  return getProviderCatalog()
+}
+
+/** Remove a catalog API key from default `.env` only. */
+export function clearCatalogKey(name: string): ProviderCatalog {
+  const trimmed = name.trim()
+  if (!trimmed) throw new Error('Key name is required')
+  if (!isCatalogEnvKey(trimmed)) {
+    throw new Error('Only API key / token env names can be cleared from the catalog')
+  }
+  removeKeyFromDefaultEnv(trimmed)
   providerCatalogCache = undefined
   return getProviderCatalog()
 }

@@ -2,6 +2,7 @@ import { createFileRoute } from '@tanstack/react-router'
 import { json } from '@tanstack/react-start'
 import { isAuthenticated } from '../../../server/auth-middleware'
 import { updateAllProfilesModelProvider } from '../../../server/profiles-browser'
+import { materializeCatalogProviderKeyToProfile } from '../../../server/provider-catalog'
 import { requireJsonContentType } from '../../../server/rate-limit'
 
 export const Route = createFileRoute('/api/profiles/update-all-model-provider')(
@@ -28,6 +29,10 @@ export const Route = createFileRoute('/api/profiles/update-all-model-provider')(
               )
             }
             const result = updateAllProfilesModelProvider(providerId, modelId)
+            for (const entry of result.updated) {
+              if (!entry.ok) continue
+              materializeCatalogProviderKeyToProfile(entry.name, providerId)
+            }
             const failed = result.updated.filter((entry) => !entry.ok)
             return json({
               ok: failed.length === 0,
