@@ -21,18 +21,23 @@ import {
   type AgentSessionEngine,
 } from '@agorax/agent-activity-core'
 
-type RememberedOpenTurn = {
+export type RememberedOpenTurn = {
   clientSubmitId: string
   turnId: string
+  rememberedAtUnixMs: number
 }
 
 /** Open-turn nonce per session — turn identity, not a messageId. */
 const rememberedOpenTurnBySession = new Map<string, RememberedOpenTurn>()
 
+/** Orphan grace: ingest→activeTurn gap must not clear the nonce. */
+export const REMEMBERED_OPEN_TURN_ORPHAN_GRACE_MS = 30_000
+
 export function rememberOpenTurn(input: {
   agentSessionId: string
   clientSubmitId: string
   turnId: string
+  nowUnixMs?: number
 }): void {
   const agentSessionId = input.agentSessionId.trim()
   const clientSubmitId = input.clientSubmitId.trim()
@@ -41,6 +46,7 @@ export function rememberOpenTurn(input: {
   rememberedOpenTurnBySession.set(agentSessionId, {
     clientSubmitId,
     turnId: turnId || `turn-${clientSubmitId}`,
+    rememberedAtUnixMs: input.nowUnixMs ?? Date.now(),
   })
 }
 
@@ -48,10 +54,56 @@ export function clearRememberedOpenTurn(agentSessionId: string): void {
   rememberedOpenTurnBySession.delete(agentSessionId.trim())
 }
 
+/** Drop nonce(s) for a finished/failed submit — Engine settle path. */
+export function clearRememberedOpenTurnBySubmitId(clientSubmitId: string): void {
+  const id = clientSubmitId.trim()
+  if (!id) return
+  for (const [sessionId, remembered] of rememberedOpenTurnBySession) {
+    if (remembered.clientSubmitId === id) {
+      rememberedOpenTurnBySession.delete(sessionId)
+    }
+  }
+}
+
 export function getRememberedOpenTurn(
   agentSessionId: string,
 ): RememberedOpenTurn | null {
   return rememberedOpenTurnBySession.get(agentSessionId.trim()) ?? null
+}
+
+/**
+ * When to drop the open-turn nonce so queued follow-ups can enter Engine.
+ *
+ * - Prefer matching settled turnId (Hermes `turn-<submitId>`).
+ * - Allow `activeTurn` still non-null while `phase === 'settled'` (same as
+ *   managed) — requiring `!active` left the gate stuck after Host settle.
+ * - Orphan remount/reconcile: no running turn and nonce age past grace.
+ */
+export function shouldClearRememberedOpenTurn(input: {
+  remembered: RememberedOpenTurn
+  activeTurn?: { turnId?: string; phase?: string } | null
+  latestTurn?: { turnId?: string; phase?: string } | null
+  nowUnixMs?: number
+}): boolean {
+  const activePhase = input.activeTurn?.phase?.trim() ?? ''
+  if (activePhase.length > 0 && activePhase !== 'settled') return false
+
+  const latestPhase = input.latestTurn?.phase?.trim() ?? ''
+  const latestTurnId = input.latestTurn?.turnId?.trim() ?? ''
+  const rememberedTurnId = input.remembered.turnId.trim()
+  if (latestPhase === 'settled' && latestTurnId === rememberedTurnId) {
+    return true
+  }
+
+  const now = input.nowUnixMs ?? Date.now()
+  const age = now - input.remembered.rememberedAtUnixMs
+  if (age < REMEMBERED_OPEN_TURN_ORPHAN_GRACE_MS) return false
+
+  // No unsettled Engine turn — nonce is leftover from remount / turnId rewrite.
+  if (!activePhase || activePhase === 'settled') {
+    if (!latestPhase || latestPhase === 'settled') return true
+  }
+  return false
 }
 
 /** Test helper — do not use in product paths. */

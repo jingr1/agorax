@@ -61,6 +61,7 @@ import {
   queuedMessageCount,
 } from './lib/session-message-queue'
 import { isChatTurnBusyGateOpen } from './lib/chat-turn-busy-gate'
+import { clearRememberedOpenTurn } from './lib/engine-user-prompt-ingest'
 import {
   appendHistoryMessage,
   chatQueryKeys,
@@ -860,7 +861,8 @@ export function ChatScreen({
   // Settle probe (recovery latch only): while send-path waiting is set, probe
   // active-run even if SSE reports connected. After gateway interrupt the run
   // is often already gone and no `done` arrives — without this, waiting stuck
-  // until the 120s failsafe. Does not drive Working (hermesTurnBusy = Engine).
+  // until the 120s failsafe. Also recovers ghost busy when localIsStreaming
+  // stayed true after the server run already finished (queued follow-ups).
   useEffect(() => {
     if (!waitingForResponse || !resolvedSessionKey) return
 
@@ -868,13 +870,6 @@ export function ChatScreen({
     let cancelled = false
 
     async function probeActiveRun() {
-      // Skip only while this tab's AbortController is still live. Do not treat
-      // leftover Zustand streamingState as "still running" — that deadlocks
-      // Stop after remount/handoff when the server run is already gone.
-      if (localIsStreamingRef.current) {
-        missingRunCount = 0
-        return
-      }
       try {
         const res = await fetch(
           `/api/sessions/${encodeURIComponent(resolvedSessionKey)}/active-run`,
@@ -896,13 +891,21 @@ export function ChatScreen({
         }
         if (decision === 'missing') {
           missingRunCount += 1
-          // Allow ~one registration lag window (2 probes) before settling.
-          if (missingRunCount < 2) {
+          // Local AbortController still "streaming" needs a longer miss window
+          // (registration lag) before we treat the run as gone.
+          const need = localIsStreamingRef.current ? 4 : 2
+          if (missingRunCount < need) {
             if (!hasLiveWriteThrough) refreshHistoryRef.current()
             return
           }
         }
 
+        // Server has no live run — force-clear client busy + open-turn nonce so
+        // queued follow-ups can drain into Engine.
+        if (localIsStreamingRef.current) {
+          abortActiveStreamRef.current()
+        }
+        clearRememberedOpenTurn(resolvedSessionKey)
         useChatStore.getState().clearStreamingSession(resolvedSessionKey)
         setLiveToolActivity([])
         streamFinish()
@@ -2103,7 +2106,7 @@ export function ChatScreen({
    * Simplified sendMessage - fire and forget.
    * Response arrives via SSE stream, not via this function.
    */
-  const { sendMessage } = useChatSubmission({ hermesTurnBusy, localIsStreamingRef, hermesEngineChat, setQueueVersion, thinkingLevelRef, setLocalActivity, isPortableMode, queryClient, activeProfileName, setSending, setError, clearCompletedStreaming, setWaitingForResponse, activeSendRef, failsafeTimerRef, streamFinish, finalDisplayMessages, streamStart, startStreaming, currentModel, workspaceProfileName, sending })
+  const { sendMessage } = useChatSubmission({ hermesTurnBusy, localIsStreamingRef, hermesEngineChat, setQueueVersion, thinkingLevelRef, setLocalActivity, isPortableMode, queryClient, activeProfileName, setSending, setError, clearCompletedStreaming, setWaitingForResponse, activeSendRef, failsafeTimerRef, abortActiveStreamRef, streamFinish, finalDisplayMessages, streamStart, startStreaming, currentModel, workspaceProfileName, sending })
 
   useLayoutEffect(() => {
     if (isNewChat) return
@@ -2736,6 +2739,7 @@ export function ChatScreen({
     setLiveToolActivity([])
     clearCompletedStreaming()
     setSending(false)
+    if (stopSessionKey) clearRememberedOpenTurn(stopSessionKey)
     streamFinish()
   }, [
     activeFriendlyId,

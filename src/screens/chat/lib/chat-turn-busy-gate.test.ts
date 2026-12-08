@@ -75,4 +75,20 @@ describe('canDrainQueuedFollowUp', () => {
       }),
     ).toBe(true)
   })
+
+  it('blocks drain while remembered open turn remains after Engine idle', () => {
+    rememberOpenTurn({
+      agentSessionId: 'sess-stuck',
+      clientSubmitId: 'prior',
+      turnId: 'turn-prior',
+    })
+    expect(
+      canDrainQueuedFollowUp({
+        wasBusy: true,
+        agentSessionId: 'sess-stuck',
+        turnBusy: false,
+        activeTurnPhase: 'settled',
+      }),
+    ).toBe(false)
+  })
 })

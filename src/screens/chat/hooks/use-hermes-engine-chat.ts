@@ -25,6 +25,7 @@ import {
 import {
   clearRememberedOpenTurn,
   getRememberedOpenTurn,
+  shouldClearRememberedOpenTurn,
 } from '../lib/engine-user-prompt-ingest'
 import type { AgentInteractionResponseInput } from '../components/agent-interaction-panel'
 import type { ChatMessage } from '../types'
@@ -217,22 +218,20 @@ export function useHermesEngineChatState(input: {
     runtime.reconcileHistory(sid, input.historyMessages)
   }, [agentSessionId, input.historyMessages, input.historyReady, runtime])
 
-  // Drop open-turn nonce only when *this* remembered turn settles.
-  // Clearing on any settled latestTurn races the gap after ingest (remembered
-  // set, activeTurn not yet created) while a prior settled latestTurn still
-  // sits on the session — that opened the composer gate mid-stream.
+  // Drop open-turn nonce when *this* turn settles (or orphan after remount).
+  // Do not clear on an arbitrary prior settled latestTurn during the
+  // ingest→activeTurn gap — shouldClearRememberedOpenTurn owns that race.
   useEffect(() => {
     const sid = agentSessionId
     if (!sid) return
     const remembered = getRememberedOpenTurn(sid)
     if (!remembered) return
-    const active = chatState.activeTurn
-    if (active && active.phase !== 'settled') return
-    const settled = chatState.latestTurn
     if (
-      !active &&
-      settled?.phase === 'settled' &&
-      settled.turnId === remembered.turnId
+      shouldClearRememberedOpenTurn({
+        remembered,
+        activeTurn: chatState.activeTurn,
+        latestTurn: chatState.latestTurn,
+      })
     ) {
       clearRememberedOpenTurn(sid)
     }

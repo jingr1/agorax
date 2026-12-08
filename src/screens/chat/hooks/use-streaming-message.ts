@@ -8,6 +8,7 @@ import {
 } from '@/stores/hermes-chat-runtime'
 import { assistantMessageIdForRun } from '@/lib/chat-turn-identity'
 import { pushActivity } from '@/components/inspector/activity-store'
+import { clearRememberedOpenTurn } from '../lib/engine-user-prompt-ingest'
 import { readCachedActiveProfile } from './use-profiles'
 
 /**
@@ -243,7 +244,9 @@ export function useStreamingMessage(options: UseStreamingMessageOptions = {}) {
       lifecyclePhaseRef.current = 'error'
       clearHandoffTimer()
       clearSendStreamRun()
-      clearStreamingSession(activeSessionKeyRef.current)
+      const failedSessionKey = activeSessionKeyRef.current
+      clearStreamingSession(failedSessionKey)
+      if (failedSessionKey) clearRememberedOpenTurn(failedSessionKey)
       setState((prev) => ({
         ...prev,
         isStreaming: false,
@@ -416,6 +419,9 @@ export function useStreamingMessage(options: UseStreamingMessageOptions = {}) {
       }
 
       const sessionKey = activeSessionKeyRef.current
+      // Composer queue gate reads rememberedOpenTurn — clear on terminal
+      // stream even if Engine effect missed the settle edge.
+      if (sessionKey) clearRememberedOpenTurn(sessionKey)
       const liveStreaming = useChatStore.getState().getStreamingState(sessionKey)
       // Prefer refs; fall back to store write-through (SSE may have filled the
       // durable row while fullTextRef lagged after Engine port pump).
@@ -1149,6 +1155,7 @@ export function useStreamingMessage(options: UseStreamingMessageOptions = {}) {
         for (const key of keysToClear) {
           store.clearSessionWaiting(key)
           store.clearStreamingSession(key)
+          clearRememberedOpenTurn(key)
         }
         activeRunIdRef.current = null
       }

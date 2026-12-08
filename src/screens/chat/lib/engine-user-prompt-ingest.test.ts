@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it } from 'vitest'
 import { selectSessionMessages } from '@agorax/agent-activity-core'
 import {
   createHermesAgentEngine,
@@ -8,8 +8,13 @@ import {
   selectHermesChatState,
 } from './hermes-agent-engine'
 import {
+  __resetRememberedOpenTurnForTests,
+  clearRememberedOpenTurnBySubmitId,
   getRememberedOpenTurn,
   ingestEngineUserPromptMessage,
+  rememberOpenTurn,
+  REMEMBERED_OPEN_TURN_ORPHAN_GRACE_MS,
+  shouldClearRememberedOpenTurn,
 } from './engine-user-prompt-ingest'
 import { projectChatToTranscriptRows } from './agent-transcript-vm'
 import { createTestActivityCoordinator } from './test-activity-coordinator'
@@ -50,7 +55,7 @@ describe('ingestEngineUserPromptMessage', () => {
 
     // Tutti contract: durable Engine bucket has no optimistic user.
     expect(selectSessionMessages(engine.getSnapshot(), 'sess-1')).toEqual([])
-    expect(getRememberedOpenTurn('sess-1')).toEqual({
+    expect(getRememberedOpenTurn('sess-1')).toMatchObject({
       clientSubmitId: 'c-continue',
       turnId: 'turn-c-continue',
     })
@@ -72,5 +77,95 @@ describe('ingestEngineUserPromptMessage', () => {
     ).toEqual(['user:c-continue', 'processing:c-continue'])
     coordinator.dispose()
     engine.dispose()
+  })
+})
+
+describe('shouldClearRememberedOpenTurn', () => {
+  beforeEach(() => {
+    __resetRememberedOpenTurnForTests()
+  })
+
+  it('clears when latestTurn settled matches remembered turnId even if active is still settled', () => {
+    // Bug: Hermes required !active; settled-but-non-null active left the
+    // composer gate open so queued follow-ups never entered Engine.
+    const remembered = {
+      clientSubmitId: 'c1',
+      turnId: 'turn-c1',
+      rememberedAtUnixMs: 1_000,
+    }
+    expect(
+      shouldClearRememberedOpenTurn({
+        remembered,
+        activeTurn: { turnId: 'turn-c1', phase: 'settled' },
+        latestTurn: { turnId: 'turn-c1', phase: 'settled' },
+        nowUnixMs: 1_100,
+      }),
+    ).toBe(true)
+  })
+
+  it('does not clear during ingest→activeTurn gap while a prior settled turn sits on latestTurn', () => {
+    const remembered = {
+      clientSubmitId: 'c2',
+      turnId: 'turn-c2',
+      rememberedAtUnixMs: 1_000,
+    }
+    expect(
+      shouldClearRememberedOpenTurn({
+        remembered,
+        activeTurn: null,
+        latestTurn: { turnId: 'turn-prior', phase: 'settled' },
+        nowUnixMs: 1_000 + 5_000,
+      }),
+    ).toBe(false)
+  })
+
+  it('clears orphan nonce after grace when Engine has no running turn', () => {
+    const remembered = {
+      clientSubmitId: 'c3',
+      turnId: 'turn-c3',
+      rememberedAtUnixMs: 1_000,
+    }
+    expect(
+      shouldClearRememberedOpenTurn({
+        remembered,
+        activeTurn: null,
+        latestTurn: { turnId: 'turn-other', phase: 'settled' },
+        nowUnixMs: 1_000 + REMEMBERED_OPEN_TURN_ORPHAN_GRACE_MS,
+      }),
+    ).toBe(true)
+  })
+
+  it('keeps gate closed while activeTurn is still running', () => {
+    const remembered = {
+      clientSubmitId: 'c4',
+      turnId: 'turn-c4',
+      rememberedAtUnixMs: 1_000,
+    }
+    expect(
+      shouldClearRememberedOpenTurn({
+        remembered,
+        activeTurn: { turnId: 'turn-c4', phase: 'running' },
+        latestTurn: { turnId: 'turn-c4', phase: 'running' },
+        nowUnixMs: 1_000 + REMEMBERED_OPEN_TURN_ORPHAN_GRACE_MS + 1,
+      }),
+    ).toBe(false)
+  })
+})
+
+describe('clearRememberedOpenTurnBySubmitId', () => {
+  beforeEach(() => {
+    __resetRememberedOpenTurnForTests()
+  })
+
+  it('drops the nonce so a queued follow-up can ingest', () => {
+    rememberOpenTurn({
+      agentSessionId: 'sess-q',
+      clientSubmitId: 'prior',
+      turnId: 'turn-prior',
+      nowUnixMs: 1,
+    })
+    expect(getRememberedOpenTurn('sess-q')?.clientSubmitId).toBe('prior')
+    clearRememberedOpenTurnBySubmitId('prior')
+    expect(getRememberedOpenTurn('sess-q')).toBeNull()
   })
 })

@@ -32,7 +32,10 @@ import {
   reconcileHermesHistoryIntoEngine,
   selectHermesChatState,
 } from '@/screens/chat/lib/hermes-agent-engine'
-import { getRememberedOpenTurn } from '@/screens/chat/lib/engine-user-prompt-ingest'
+import {
+  clearRememberedOpenTurnBySubmitId,
+  getRememberedOpenTurn,
+} from '@/screens/chat/lib/engine-user-prompt-ingest'
 import { createHermesSessionReconcilePort } from '@/lib/hermes-runtime/reconcile-port'
 import { isDaemonCanonicalHistory } from '@/lib/hermes-display-sot'
 import type { AgoraxRunMapping } from '@/server/agent-runtime/hermes-native-bridge'
@@ -338,6 +341,10 @@ export function getHermesChatRuntime(
       hooksRef.current?.onSessionResolved?.(payload)
     },
     onSendCompleted: (clientSubmitId, error) => {
+      // Drop open-turn nonce as soon as Engine send finishes — do not wait for
+      // the chat-screen effect (turnId / !active races left the gate stuck and
+      // queued follow-ups never entered Engine).
+      clearRememberedOpenTurnBySubmitId(clientSubmitId)
       notifyHermesSendCompleted(clientSubmitId, error)
     },
     shouldPromoteResolvedSession: ({ requestedSessionKey }) =>
