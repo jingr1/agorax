@@ -30,7 +30,6 @@ clearCompletedStreaming: () => void
 setWaitingForResponse: (waiting: boolean) => void
 activeSendRef: RefObject<{ sessionKey: string; friendlyId: string; clientId: string; } | null>
 failsafeTimerRef: RefObject<number | null>
-abortActiveStreamRef: RefObject<() => void>
 streamFinish: () => void
 finalDisplayMessages: ChatMessage[]
 streamStart: () => void
@@ -41,7 +40,7 @@ sending: boolean
 }
 
 export function useChatSubmission(context: ControllerContext) {
-const { hermesTurnBusy, localIsStreamingRef, hermesEngineChat, setQueueVersion, thinkingLevelRef, setLocalActivity, isPortableMode, queryClient, activeProfileName, setSending, setError, clearCompletedStreaming, setWaitingForResponse, activeSendRef, failsafeTimerRef, abortActiveStreamRef, streamFinish, finalDisplayMessages, streamStart, startStreaming, currentModel, workspaceProfileName, sending } = context
+const { hermesTurnBusy, localIsStreamingRef, hermesEngineChat, setQueueVersion, thinkingLevelRef, setLocalActivity, isPortableMode, queryClient, activeProfileName, setSending, setError, clearCompletedStreaming, setWaitingForResponse, activeSendRef, failsafeTimerRef, streamFinish, finalDisplayMessages, streamStart, startStreaming, currentModel, workspaceProfileName, sending } = context
 const sendMessage = useCallback(
     function sendMessage(
       sessionKey: string,
@@ -142,16 +141,16 @@ const sendMessage = useCallback(
         clientId: optimisticClientId,
       }
 
-      // Failsafe: clear waiting + local busy after 120s no matter what.
-      // waiting-only clear left localIsStreaming / rememberedOpenTurn stuck so
-      // follow-ups stayed queued and never entered Engine.
+      // Failsafe: clear waitingForResponse after 120s. Do not abort a live
+      // stream here — long tool turns exceed 120s; aborting showed
+      // "This operation was aborted" and stacked follow-ups on a live daemon turn.
+      // Open-turn nonce is cleared by onSendCompleted / finishStream / Stop.
       if (failsafeTimerRef.current) {
         window.clearTimeout(failsafeTimerRef.current)
       }
       failsafeTimerRef.current = window.setTimeout(() => {
-        clearRememberedOpenTurn(sessionKey)
-        if (localIsStreamingRef.current) {
-          abortActiveStreamRef.current()
+        if (!localIsStreamingRef.current) {
+          clearRememberedOpenTurn(sessionKey)
         }
         streamFinish()
       }, 120_000)

@@ -1072,10 +1072,22 @@ export function useStreamingMessage(options: UseStreamingMessageOptions = {}) {
           finishStream()
         }
       } catch (err) {
-        if ((err as Error).name === 'AbortError') {
+        const errName =
+          err && typeof err === 'object' && 'name' in err
+            ? String((err as { name?: unknown }).name ?? '')
+            : ''
+        const errMessage = err instanceof Error ? err.message : String(err)
+        // Chromium AbortSignal / fetch: name=AbortError, message=
+        // "This operation was aborted". Never surface that as a send failure.
+        const isAbort =
+          errName === 'AbortError' ||
+          /operation was aborted/i.test(errMessage) ||
+          errMessage === 'aborted'
+        if (isAbort) {
           eventSourceRef.current = null
           clearHandoffTimer()
           clearSendStreamRun()
+          const abortedSessionKey = activeSessionKeyRef.current
           setState((prev) => ({
             ...prev,
             isStreaming: false,
@@ -1085,12 +1097,12 @@ export function useStreamingMessage(options: UseStreamingMessageOptions = {}) {
             schedulePostAcceptanceTimeout('handoff')
             return
           }
-          clearStreamingSession(activeSessionKeyRef.current)
+          clearStreamingSession(abortedSessionKey)
+          if (abortedSessionKey) clearRememberedOpenTurn(abortedSessionKey)
           onAbort?.()
           return
         }
-        const errorMessage = err instanceof Error ? err.message : String(err)
-        markFailed(errorMessage)
+        markFailed(errMessage)
       }
     },
     [

@@ -861,8 +861,10 @@ export function ChatScreen({
   // Settle probe (recovery latch only): while send-path waiting is set, probe
   // active-run even if SSE reports connected. After gateway interrupt the run
   // is often already gone and no `done` arrives — without this, waiting stuck
-  // until the 120s failsafe. Also recovers ghost busy when localIsStreaming
-  // stayed true after the server run already finished (queued follow-ups).
+  // until the 120s failsafe. Does not drive Working (hermesTurnBusy = Engine).
+  // Never abort while localIsStreaming — active-run can lag/miss during a live
+  // Hermes turn; aborting there surfaced "This operation was aborted" and
+  // cleared the open-turn nonce so follow-ups stacked on a still-live daemon turn.
   useEffect(() => {
     if (!waitingForResponse || !resolvedSessionKey) return
 
@@ -870,6 +872,13 @@ export function ChatScreen({
     let cancelled = false
 
     async function probeActiveRun() {
+      // Skip only while this tab's AbortController is still live. Do not treat
+      // leftover Zustand streamingState as "still running" — that deadlocks
+      // Stop after remount/handoff when the server run is already gone.
+      if (localIsStreamingRef.current) {
+        missingRunCount = 0
+        return
+      }
       try {
         const res = await fetch(
           `/api/sessions/${encodeURIComponent(resolvedSessionKey)}/active-run`,
@@ -891,20 +900,13 @@ export function ChatScreen({
         }
         if (decision === 'missing') {
           missingRunCount += 1
-          // Local AbortController still "streaming" needs a longer miss window
-          // (registration lag) before we treat the run as gone.
-          const need = localIsStreamingRef.current ? 4 : 2
-          if (missingRunCount < need) {
+          // Allow ~one registration lag window (2 probes) before settling.
+          if (missingRunCount < 2) {
             if (!hasLiveWriteThrough) refreshHistoryRef.current()
             return
           }
         }
 
-        // Server has no live run — force-clear client busy + open-turn nonce so
-        // queued follow-ups can drain into Engine.
-        if (localIsStreamingRef.current) {
-          abortActiveStreamRef.current()
-        }
         clearRememberedOpenTurn(resolvedSessionKey)
         useChatStore.getState().clearStreamingSession(resolvedSessionKey)
         setLiveToolActivity([])
@@ -1249,6 +1251,13 @@ export function ChatScreen({
     ),
     onError: useCallback(
       (messageText: string) => {
+        // Abort/settle races must not look like a failed send.
+        if (/operation was aborted/i.test(messageText) || messageText === 'aborted') {
+          activeSendRef.current = null
+          setSending(false)
+          setWaitingForResponse(false)
+          return
+        }
         const activeSend = activeSendRef.current
         if (activeSend?.clientId && !isMissingAuth(messageText)) {
           updateHistoryMessageByClientIdEverywhere(
@@ -1286,7 +1295,13 @@ export function ChatScreen({
         setPendingGeneration(false, pendingSessionIdentity)
         setWaitingForResponse(false)
       },
-      [canMutateChatRoute, navigate, pendingSessionIdentity, queryClient],
+      [
+        canMutateChatRoute,
+        navigate,
+        pendingSessionIdentity,
+        queryClient,
+        setWaitingForResponse,
+      ],
     ),
     onMessageAccepted: useCallback(
       (_sessionKey: string, friendlyId: string, clientId: string) => {
@@ -2106,7 +2121,7 @@ export function ChatScreen({
    * Simplified sendMessage - fire and forget.
    * Response arrives via SSE stream, not via this function.
    */
-  const { sendMessage } = useChatSubmission({ hermesTurnBusy, localIsStreamingRef, hermesEngineChat, setQueueVersion, thinkingLevelRef, setLocalActivity, isPortableMode, queryClient, activeProfileName, setSending, setError, clearCompletedStreaming, setWaitingForResponse, activeSendRef, failsafeTimerRef, abortActiveStreamRef, streamFinish, finalDisplayMessages, streamStart, startStreaming, currentModel, workspaceProfileName, sending })
+  const { sendMessage } = useChatSubmission({ hermesTurnBusy, localIsStreamingRef, hermesEngineChat, setQueueVersion, thinkingLevelRef, setLocalActivity, isPortableMode, queryClient, activeProfileName, setSending, setError, clearCompletedStreaming, setWaitingForResponse, activeSendRef, failsafeTimerRef, streamFinish, finalDisplayMessages, streamStart, startStreaming, currentModel, workspaceProfileName, sending })
 
   useLayoutEffect(() => {
     if (isNewChat) return
