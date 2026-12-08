@@ -3,6 +3,7 @@ import { json } from '@tanstack/react-start'
 import { isAuthenticated } from '@/server/auth-middleware'
 import { AgoraxManagedAgentHttpError } from '@/server/agent-runtime/agorax-managed-agent-http-client'
 import { findHermesDaemonMessages } from '@/server/hermes-daemon-bridge'
+import { ensureHermesDaemonBackfill } from '@/server/hermes-daemon-backfill'
 import { resolveHermesDaemonSessionLookup } from '@/server/agorax-run-mapping'
 
 const MAX_MESSAGE_PAGE_LIMIT = 1000
@@ -69,12 +70,35 @@ export const Route = createFileRoute(
         }
         try {
           const lookup = resolveHermesDaemonSessionLookup(sessionId)
-          const hit = await findHermesDaemonMessages({
+          let hit = await findHermesDaemonMessages({
             candidateSessionIds: lookup.candidateSessionIds,
             preferredProfile: profile,
             afterVersion: query.afterVersion,
             limit: query.limit,
           })
+          // Mapped Hermes: import state.db gaps into daemon before reconcile.
+          // Skip when paging afterVersion>0 — older pages are already canonical.
+          if (
+            lookup.mapping &&
+            (query.afterVersion === undefined || query.afterVersion === 0)
+          ) {
+            const gatewaySessionId = lookup.primarySessionId || sessionId
+            const backfillProfile = hit?.profileName || profile
+            const backfill = await ensureHermesDaemonBackfill({
+              gatewaySessionId,
+              profileName: backfillProfile,
+              daemonMessages: hit?.messages ?? [],
+              limit: query.limit ?? 1000,
+            })
+            if (backfill.wrote > 0) {
+              hit = await findHermesDaemonMessages({
+                candidateSessionIds: lookup.candidateSessionIds,
+                preferredProfile: backfillProfile,
+                afterVersion: query.afterVersion,
+                limit: query.limit,
+              })
+            }
+          }
           if (!hit) {
             return json(
               { error: 'workspace agent session not found' },

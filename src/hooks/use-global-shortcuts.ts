@@ -1,6 +1,6 @@
 /**
  * Phase 3.1: Centralized global keyboard shortcuts
- * Handles Cmd/Ctrl+P, Cmd/Ctrl+B, Cmd/Ctrl+Shift+L
+ * Handles Cmd/Ctrl+P, Cmd/Ctrl+B, Cmd/Ctrl+J (memo side panel), Cmd/Ctrl+Shift+L
  */
 import { useEffect } from 'react'
 import { useNavigate } from '@tanstack/react-router'
@@ -28,7 +28,7 @@ export function useGlobalShortcuts() {
   const navigate = useNavigate()
   const openModal = useSearchModal((state) => state.openModal)
   const setScope = useSearchModal((state) => state.setScope)
-  const toggleChatPanel = useWorkspaceStore((s) => s.toggleChatPanel)
+  const toggleMemoPanel = useWorkspaceStore((s) => s.toggleMemoPanel)
 
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent) {
@@ -51,10 +51,10 @@ export function useGlobalShortcuts() {
         return
       }
 
-      // Cmd/Ctrl+J — Toggle chat panel
+      // Cmd/Ctrl+J — Toggle memo side panel (store closes chat panel when opening)
       if (mod && event.key.toLowerCase() === 'j' && !event.shiftKey) {
         event.preventDefault()
-        toggleChatPanel()
+        toggleMemoPanel()
         return
       }
 
@@ -68,7 +68,7 @@ export function useGlobalShortcuts() {
 
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [navigate, openModal, setScope, toggleChatPanel])
+  }, [navigate, openModal, setScope, toggleMemoPanel])
 }
 
 // Preserve for future input-focus checking

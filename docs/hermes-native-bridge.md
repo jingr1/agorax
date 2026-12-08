@@ -71,7 +71,7 @@ AgentSessionEngine
 
 **Run id 合同：** `send-stream` 的 Workspace UUID 仅绑定 Stop/Abort；SSE `started` **不**把它当作 `runId`。Durable host 只在 gateway `run_*`（`isHermesDurableRunId`）出现后分配；此前 thinking/text 在 adapter 内缓冲，拿到 `run_*` 后一次性 flush 到 `assistant:<runId>` / `:thinking`，busy 期即可画 Activity。
 
-`send-stream` 经 daemon `POST …/hermes-bridge/sessions/:id/activity` 把强 id 写入 `workspace_agent_messages`（需 `AGORAX_MANAGED_AGENT_URL`）。已有 `agorax_run_mapping` 的会话：**即使 daemon 空页也不回退** gateway/`state.db` 展示。纯 CLI/`state.db`（无 mapping）标 `external`，弱 id 只读。`collab.db` `hermes_canonical_*` 仅为迁移期只读回退，不再写入。Gateway compaction 只影响执行上下文。
+`send-stream` 经 daemon `POST …/hermes-bridge/sessions/:id/activity` 把强 id 写入 `workspace_agent_messages`（需 `AGORAX_MANAGED_AGENT_URL`）。**Gateway / `state.db` = 执行；daemon `agent.db` = 展示。** 已有 `agorax_run_mapping` 的会话：**不回退** gateway/`state.db` 当展示 SoT。打开 `/api/history` 或 Engine reconcile 读路径时，若 daemon 空页或相对 `state.db` 缺 user 回合，先懒 import（`ensureHermesDaemonBackfill`）再只返回 daemon 页；import 失败仍返回当前 daemon（可空），不改双源展示。纯 CLI/`state.db`（无 mapping）标 `external`，弱 id 只读。`collab.db` `hermes_canonical_*` 仅为迁移期只读回退，不再写入。Gateway compaction 只影响执行上下文。
 
 ### 2.2 Adapter 职责
 
@@ -135,7 +135,7 @@ Workspace 侧（或 collab.db）维护稳定映射，避免把 gateway id 直接
 1. CreateSession → 打开 gateway session；**durable `agentSessionId` = `gatewaySessionId`**（避免 Engine UUID 与 gateway 分叉导致刷新后 mapped 空页）。若 Host 曾预分配 UUID，仍写一条 UUID→gateway 映射供过渡查找。
 2. SendInput → 新 `turnId`，调用 gateway send-stream，绑定 `hermesRunId`；hermes-bridge persist 写入 daemon `hermes:<profile>` 下的 gateway session id。
 3. CancelTurn → 走 gateway abort API；**禁止**对 tmux TUI 发送 C-c 杀进程。Turn cancel = 停止等待 + canonical settle（`outcome=canceled`）。
-4. Reconcile / `/api/history` → `resolveHermesDaemonSessionLookup`（gateway 优先）；daemon 404 不是 confirmed empty，可回退 gateway/profile；仅 daemon 确认 0 行时才对 mapped session 返回空页。History 的 `profile` 必须与 persist 的 workspace profile 一致。
+4. Reconcile / `/api/history` → `resolveHermesDaemonSessionLookup`（gateway 优先）；mapped 时先按需 `state.db`→daemon 懒 import，再读 daemon。daemon 404 不是 confirmed empty，可回退 gateway/profile（仅无 mapping / 未确认空页）；mapped 且 daemon 确认 0 行（import 后仍空）才返回空页。History 的 `profile` 必须与 persist 的 workspace profile 一致。
 
 ## 5. Cancel 规则
 

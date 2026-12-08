@@ -19,6 +19,7 @@ import {
   daemonActivityToChatHistory,
   findHermesDaemonMessages,
 } from '../../server/hermes-daemon-bridge'
+import { ensureHermesDaemonBackfill } from '../../server/hermes-daemon-backfill'
 import {
   hasHermesCanonicalMessages,
   hermesCanonicalMessagesToChatHistory,
@@ -81,11 +82,31 @@ export const Route = createFileRoute('/api/history')({
             const lookup = resolveHermesDaemonSessionLookup(sqliteSessionId)
             const mapped = lookup.mapping !== null
             try {
-              const hit = await findHermesDaemonMessages({
+              let hit = await findHermesDaemonMessages({
                 candidateSessionIds: lookup.candidateSessionIds,
                 preferredProfile: profile,
                 limit: limit > 0 ? limit : 1000,
               })
+              // Mapped sessions display only daemon. Import state.db gaps into
+              // daemon before treating empty/short pages as authoritative.
+              if (mapped) {
+                const gatewaySessionId =
+                  lookup.primarySessionId || sqliteSessionId
+                const backfillProfile = hit?.profileName || profile
+                const backfill = await ensureHermesDaemonBackfill({
+                  gatewaySessionId,
+                  profileName: backfillProfile,
+                  daemonMessages: hit?.messages ?? [],
+                  limit: limit > 0 ? limit : 1000,
+                })
+                if (backfill.wrote > 0) {
+                  hit = await findHermesDaemonMessages({
+                    candidateSessionIds: lookup.candidateSessionIds,
+                    preferredProfile: backfillProfile,
+                    limit: limit > 0 ? limit : 1000,
+                  })
+                }
+              }
               if (hit && hit.messages.length > 0) {
                 const chatMessages = daemonActivityToChatHistory(hit.messages)
                 const bounded =
@@ -100,9 +121,8 @@ export const Route = createFileRoute('/api/history')({
                   resolvedProfile: hit.profileName,
                 })
               }
-              // Mapped + preferred workspace confirmed empty: idle.
-              // Do NOT fail-closed on daemon 404/unreachable — that wiped new
-              // sessions when profile/id mismatched while gateway still had msg-*.
+              // Mapped + preferred workspace confirmed empty (after import):
+              // idle. Do NOT fall back to state.db display SoT.
               if (mapped && hit && hit.messages.length === 0) {
                 return json({
                   sessionKey: sqliteSessionId,

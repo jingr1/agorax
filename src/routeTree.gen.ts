@@ -77,6 +77,7 @@ import { Route as ApiSessionSendRouteImport } from './routes/api/session-send'
 import { Route as ApiSessionHistoryRouteImport } from './routes/api/session-history'
 import { Route as ApiSendStreamRouteImport } from './routes/api/send-stream'
 import { Route as ApiSendRouteImport } from './routes/api/send'
+import { Route as ApiScratchpadRouteImport } from './routes/api/scratchpad'
 import { Route as ApiRoomsRouteImport } from './routes/api/rooms'
 import { Route as ApiProviderUsageRouteImport } from './routes/api/provider-usage'
 import { Route as ApiProjectsRouteImport } from './routes/api/projects'
@@ -612,6 +613,11 @@ const ApiSendStreamRoute = ApiSendStreamRouteImport.update({
 const ApiSendRoute = ApiSendRouteImport.update({
   id: '/api/send',
   path: '/api/send',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiScratchpadRoute = ApiScratchpadRouteImport.update({
+  id: '/api/scratchpad',
+  path: '/api/scratchpad',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ApiRoomsRoute = ApiRoomsRouteImport.update({
@@ -1714,6 +1720,7 @@ export interface FileRoutesByFullPath {
   '/api/projects': typeof ApiProjectsRoute
   '/api/provider-usage': typeof ApiProviderUsageRoute
   '/api/rooms': typeof ApiRoomsRouteWithChildren
+  '/api/scratchpad': typeof ApiScratchpadRoute
   '/api/send': typeof ApiSendRoute
   '/api/send-stream': typeof ApiSendStreamRoute
   '/api/session-history': typeof ApiSessionHistoryRoute
@@ -1975,6 +1982,7 @@ export interface FileRoutesByTo {
   '/api/projects': typeof ApiProjectsRoute
   '/api/provider-usage': typeof ApiProviderUsageRoute
   '/api/rooms': typeof ApiRoomsRouteWithChildren
+  '/api/scratchpad': typeof ApiScratchpadRoute
   '/api/send': typeof ApiSendRoute
   '/api/send-stream': typeof ApiSendStreamRoute
   '/api/session-history': typeof ApiSessionHistoryRoute
@@ -2240,6 +2248,7 @@ export interface FileRoutesById {
   '/api/projects': typeof ApiProjectsRoute
   '/api/provider-usage': typeof ApiProviderUsageRoute
   '/api/rooms': typeof ApiRoomsRouteWithChildren
+  '/api/scratchpad': typeof ApiScratchpadRoute
   '/api/send': typeof ApiSendRoute
   '/api/send-stream': typeof ApiSendStreamRoute
   '/api/session-history': typeof ApiSessionHistoryRoute
@@ -2506,6 +2515,7 @@ export interface FileRouteTypes {
     | '/api/projects'
     | '/api/provider-usage'
     | '/api/rooms'
+    | '/api/scratchpad'
     | '/api/send'
     | '/api/send-stream'
     | '/api/session-history'
@@ -2767,6 +2777,7 @@ export interface FileRouteTypes {
     | '/api/projects'
     | '/api/provider-usage'
     | '/api/rooms'
+    | '/api/scratchpad'
     | '/api/send'
     | '/api/send-stream'
     | '/api/session-history'
@@ -3031,6 +3042,7 @@ export interface FileRouteTypes {
     | '/api/projects'
     | '/api/provider-usage'
     | '/api/rooms'
+    | '/api/scratchpad'
     | '/api/send'
     | '/api/send-stream'
     | '/api/session-history'
@@ -3296,6 +3308,7 @@ export interface RootRouteChildren {
   ApiProjectsRoute: typeof ApiProjectsRoute
   ApiProviderUsageRoute: typeof ApiProviderUsageRoute
   ApiRoomsRoute: typeof ApiRoomsRouteWithChildren
+  ApiScratchpadRoute: typeof ApiScratchpadRoute
   ApiSendRoute: typeof ApiSendRoute
   ApiSendStreamRoute: typeof ApiSendStreamRoute
   ApiSessionHistoryRoute: typeof ApiSessionHistoryRoute
@@ -3899,6 +3912,13 @@ declare module '@tanstack/react-router' {
       path: '/api/send'
       fullPath: '/api/send'
       preLoaderRoute: typeof ApiSendRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/scratchpad': {
+      id: '/api/scratchpad'
+      path: '/api/scratchpad'
+      fullPath: '/api/scratchpad'
+      preLoaderRoute: typeof ApiScratchpadRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/rooms': {
@@ -5767,6 +5787,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiProjectsRoute: ApiProjectsRoute,
   ApiProviderUsageRoute: ApiProviderUsageRoute,
   ApiRoomsRoute: ApiRoomsRouteWithChildren,
+  ApiScratchpadRoute: ApiScratchpadRoute,
   ApiSendRoute: ApiSendRoute,
   ApiSendStreamRoute: ApiSendStreamRoute,
   ApiSessionHistoryRoute: ApiSessionHistoryRoute,

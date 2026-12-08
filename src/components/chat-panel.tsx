@@ -1,7 +1,7 @@
 /**
- * ChatPanel — collapsible right-panel chat overlay for non-chat routes.
- * Renders a full ChatScreen in a side panel so users can chat while
- * viewing dashboard, skills, other pages, etc.
+ * ChatPanel — in-flow right dock for non-chat routes.
+ * Parent grid mounts this when open so main content shrinks (same contract
+ * as ChatSidebar / MemoPanel), instead of covering the page.
  */
 import { useCallback, useState } from 'react'
 import { useNavigate } from '@tanstack/react-router'
@@ -127,152 +127,130 @@ export function ChatPanel() {
   // Simple dropdown state
   const [showSessionList, setShowSessionList] = useState(false)
 
+  if (!isOpen) return null
+
   return (
-    <AnimatePresence>
-      {isOpen && (
-        <>
-          {/* Backdrop for narrow screens */}
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.15 }}
-            className="fixed inset-0 bg-black/20 z-10 min-[1200px]:hidden"
-            onClick={handleClose}
-            aria-hidden
-          />
-          <motion.div
-            initial={{ x: '100%', opacity: 0 }}
-            animate={{ x: 0, opacity: 1 }}
-            exit={{ x: '100%', opacity: 0 }}
-            transition={{ duration: 0.2, ease: [0.4, 0, 0.2, 1] }}
-            className="fixed right-0 bottom-0 top-[var(--titlebar-h,0px)] h-[calc(100dvh-var(--titlebar-h,0px))] max-h-[calc(100dvh-var(--titlebar-h,0px))] w-[420px] max-w-[100vw] border-l overflow-hidden flex flex-col z-20 shadow-xl"
-            style={{
-              background: 'var(--theme-bg)',
-              borderColor: 'var(--theme-border)',
-            }}
+    <aside
+      className="flex h-full min-h-0 w-[420px] max-w-[100vw] shrink-0 flex-col overflow-hidden border-l"
+      style={{
+        background: 'var(--theme-bg)',
+        borderColor: 'var(--theme-border)',
+      }}
+      role="complementary"
+      aria-label="Chat panel"
+    >
+      {/* Panel header */}
+      <div className="flex h-10 shrink-0 items-center justify-between border-b border-primary-200 px-3">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setShowSessionList((v) => !v)}
+            className="max-w-[200px] truncate text-xs font-medium text-primary-700 transition-colors hover:text-primary-900"
+            title={panelTitle}
           >
-            {/* Panel header */}
-            <div className="flex items-center justify-between h-10 px-3 border-b border-primary-200 shrink-0">
-              <div className="flex items-center gap-1.5 min-w-0">
-                <button
-                  type="button"
-                  onClick={() => setShowSessionList((v) => !v)}
-                  className="text-xs font-medium text-primary-700 hover:text-primary-900 truncate max-w-[200px] transition-colors"
-                  title={panelTitle}
-                >
-                  {panelTitle}
-                </button>
-              </div>
-              <div className="flex items-center gap-0.5">
-                <TooltipProvider>
-                  <TooltipRoot>
-                    <TooltipTrigger
-                      onClick={handleNewChat}
-                      render={
-                        <Button
-                          size="icon-sm"
-                          variant="ghost"
-                          className="text-primary-600 hover:text-primary-900"
-                          aria-label="New chat"
-                        >
-                          <HugeiconsIcon
-                            icon={PencilEdit02Icon}
-                            size={14}
-                            strokeWidth={1.5}
-                          />
-                        </Button>
-                      }
+            {panelTitle}
+          </button>
+        </div>
+        <div className="flex items-center gap-0.5">
+          <TooltipProvider>
+            <TooltipRoot>
+              <TooltipTrigger
+                onClick={handleNewChat}
+                render={
+                  <Button
+                    size="icon-sm"
+                    variant="ghost"
+                    className="text-primary-600 hover:text-primary-900"
+                    aria-label="New chat"
+                  >
+                    <HugeiconsIcon
+                      icon={PencilEdit02Icon}
+                      size={14}
+                      strokeWidth={1.5}
                     />
-                    <TooltipContent side="bottom">New chat</TooltipContent>
-                  </TooltipRoot>
-                  <TooltipRoot>
-                    <TooltipTrigger
-                      onClick={handleExpand}
-                      render={
-                        <Button
-                          size="icon-sm"
-                          variant="ghost"
-                          className="text-primary-600 hover:text-primary-900"
-                          aria-label="Expand to full chat"
-                        >
-                          <HugeiconsIcon
-                            icon={ArrowExpand01Icon}
-                            size={14}
-                            strokeWidth={1.5}
-                          />
-                        </Button>
-                      }
-                    />
-                    <TooltipContent side="bottom">Full view</TooltipContent>
-                  </TooltipRoot>
-                </TooltipProvider>
-                <Button
-                  size="icon-sm"
-                  variant="ghost"
-                  onClick={handleClose}
-                  className="text-primary-600 hover:text-primary-900"
-                  aria-label="Close chat panel"
-                >
-                  <HugeiconsIcon
-                    icon={Cancel01Icon}
-                    size={14}
-                    strokeWidth={1.5}
-                  />
-                </Button>
-              </div>
-            </div>
-
-            {/* Session switcher dropdown */}
-            <AnimatePresence>
-              {showSessionList && (
-                <motion.div
-                  initial={{ height: 0, opacity: 0 }}
-                  animate={{ height: 'auto', opacity: 1 }}
-                  exit={{ height: 0, opacity: 0 }}
-                  transition={{ duration: 0.15 }}
-                  className="border-b border-primary-200 overflow-hidden"
-                >
-                  <div className="max-h-48 overflow-y-auto py-1">
-                    {sessions.map((s) => (
-                      <button
-                        key={s.key}
-                        type="button"
-                        onClick={() => {
-                          handleSelectSession(s.friendlyId)
-                          setShowSessionList(false)
-                        }}
-                        className={`w-full text-left px-3 py-1.5 text-xs truncate transition-colors ${
-                          s.friendlyId === activeFriendlyId
-                            ? 'bg-accent-500/10 text-accent-600'
-                            : 'text-primary-700 hover:bg-primary-100'
-                        }`}
-                      >
-                        {s.label || s.title || s.derivedTitle || s.friendlyId}
-                      </button>
-                    ))}
-                  </div>
-                </motion.div>
-              )}
-            </AnimatePresence>
-
-            {/* Chat content */}
-            <div className="relative flex flex-1 min-h-0 flex-col overflow-hidden">
-              <ChatScreen
-                key={activeFriendlyId}
-                activeFriendlyId={activeFriendlyId}
-                isNewChat={isNewChat}
-                forcedSessionKey={forcedSessionKey}
-                onSessionResolved={
-                  isNewChat ? handleSessionResolved : undefined
+                  </Button>
                 }
-                compact
-                embedded
               />
+              <TooltipContent side="bottom">New chat</TooltipContent>
+            </TooltipRoot>
+            <TooltipRoot>
+              <TooltipTrigger
+                onClick={handleExpand}
+                render={
+                  <Button
+                    size="icon-sm"
+                    variant="ghost"
+                    className="text-primary-600 hover:text-primary-900"
+                    aria-label="Expand to full chat"
+                  >
+                    <HugeiconsIcon
+                      icon={ArrowExpand01Icon}
+                      size={14}
+                      strokeWidth={1.5}
+                    />
+                  </Button>
+                }
+              />
+              <TooltipContent side="bottom">Full view</TooltipContent>
+            </TooltipRoot>
+          </TooltipProvider>
+          <Button
+            size="icon-sm"
+            variant="ghost"
+            onClick={handleClose}
+            className="text-primary-600 hover:text-primary-900"
+            aria-label="Close chat panel"
+          >
+            <HugeiconsIcon icon={Cancel01Icon} size={14} strokeWidth={1.5} />
+          </Button>
+        </div>
+      </div>
+
+      {/* Session switcher dropdown */}
+      <AnimatePresence>
+        {showSessionList && (
+          <motion.div
+            initial={{ height: 0, opacity: 0 }}
+            animate={{ height: 'auto', opacity: 1 }}
+            exit={{ height: 0, opacity: 0 }}
+            transition={{ duration: 0.15 }}
+            className="overflow-hidden border-b border-primary-200"
+          >
+            <div className="max-h-48 overflow-y-auto py-1">
+              {sessions.map((s) => (
+                <button
+                  key={s.key}
+                  type="button"
+                  onClick={() => {
+                    handleSelectSession(s.friendlyId)
+                    setShowSessionList(false)
+                  }}
+                  className={`w-full truncate px-3 py-1.5 text-left text-xs transition-colors ${
+                    s.friendlyId === activeFriendlyId
+                      ? 'bg-accent-500/10 text-accent-600'
+                      : 'text-primary-700 hover:bg-primary-100'
+                  }`}
+                >
+                  {s.label || s.title || s.derivedTitle || s.friendlyId}
+                </button>
+              ))}
             </div>
           </motion.div>
-        </>
-      )}
-    </AnimatePresence>
+        )}
+      </AnimatePresence>
+
+      {/* Chat content */}
+      <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+        <ChatScreen
+          key={activeFriendlyId}
+          activeFriendlyId={activeFriendlyId}
+          isNewChat={isNewChat}
+          forcedSessionKey={forcedSessionKey}
+          onSessionResolved={isNewChat ? handleSessionResolved : undefined}
+          compact
+          embedded
+        />
+      </div>
+    </aside>
   )
 }

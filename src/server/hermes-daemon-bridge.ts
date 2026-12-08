@@ -201,6 +201,80 @@ export async function persistHermesTurnToDaemon(
   return { ok: true, latestVersion }
 }
 
+export type HermesBridgeActivityMessage = {
+  messageId: string
+  turnId: string
+  role: string
+  kind: string
+  status: string
+  payload: Record<string, unknown>
+  occurredAtUnixMs: number
+}
+
+/**
+ * Persist arbitrary strong-id activity rows (live turn or state.db import).
+ * No-ops when AGORAX_MANAGED_AGENT_URL is unset or messages are empty.
+ */
+export async function persistHermesActivityToDaemon(input: {
+  agentSessionId: string
+  profileName?: string
+  turnId?: string
+  settled?: boolean
+  outcome?: string
+  messages: readonly HermesBridgeActivityMessage[]
+}): Promise<HermesBridgePersistResult> {
+  const baseUrl = process.env.AGORAX_MANAGED_AGENT_URL?.trim()
+  if (!baseUrl) return { ok: false, latestVersion: 0 }
+
+  const agentSessionId = input.agentSessionId.trim()
+  if (!agentSessionId || input.messages.length === 0) {
+    return { ok: false, latestVersion: 0 }
+  }
+
+  const turnId = input.turnId?.trim() || ''
+  const settled = input.settled !== false
+  const workspaceId = hermesDaemonWorkspaceId(input.profileName)
+  const path = `/v1/workspaces/${encodeURIComponent(workspaceId)}/hermes-bridge/sessions/${encodeURIComponent(agentSessionId)}/activity`
+  const response = await fetch(`${baseUrl.replace(/\/$/, '')}${path}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({
+      providerSessionId: agentSessionId,
+      ...(turnId ? { turnId } : {}),
+      phase: settled ? 'settled' : 'running',
+      outcome: settled
+        ? input.outcome?.trim() || 'completed'
+        : '',
+      messages: input.messages.map((message) => ({
+        messageId: message.messageId,
+        turnId: message.turnId,
+        role: message.role,
+        kind: message.kind,
+        status: message.status,
+        payload: message.payload,
+        // Go hermes-bridge unmarshals occurredAtUnixMs as int64.
+        occurredAtUnixMs: Math.trunc(message.occurredAtUnixMs || Date.now()),
+      })),
+    }),
+  })
+  if (!response.ok) {
+    const detail = await response.text().catch(() => '')
+    throw new Error(
+      `hermes daemon bridge failed: ${response.status} ${path}${detail ? `: ${detail}` : ''}`,
+    )
+  }
+  const body = (await response.json().catch(() => null)) as {
+    latestVersion?: unknown
+  } | null
+  const latestVersion =
+    typeof body?.latestVersion === 'number' &&
+    Number.isSafeInteger(body.latestVersion) &&
+    body.latestVersion >= 0
+      ? body.latestVersion
+      : 0
+  return { ok: true, latestVersion }
+}
+
 export async function listHermesDaemonMessages(input: {
   agentSessionId: string
   profileName?: string

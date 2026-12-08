@@ -22,7 +22,6 @@ import {
 } from 'react'
 import { useNavigate, useRouterState } from '@tanstack/react-router'
 import { fetchClaudeAuthStatus, type AuthStatus } from '@/lib/claude-auth'
-import { cn } from '@/lib/utils'
 import { ConnectionStartupScreen } from '@/components/connection-startup-screen'
 import { ErrorBoundary } from '@/components/error-boundary'
 import { ChatSidebar } from '@/screens/chat/components/chat-sidebar'
@@ -42,7 +41,11 @@ const LoginScreen = lazy(() =>
     default: m.LoginScreen,
   })),
 )
-import { ChatPanelToggle } from '@/components/chat-panel-toggle'
+import {
+  DESKTOP_MEMO_PANEL_WIDTH_PX,
+  MemoPanel,
+  MemoPanelToggle,
+} from '@/components/memo-capture'
 import { MobileTabBar } from '@/components/mobile-tab-bar'
 import { MobileHamburgerMenu } from '@/components/mobile-hamburger-menu'
 import { MobilePageHeader } from '@/components/mobile-page-header'
@@ -88,6 +91,8 @@ export function WorkspaceShell({ children }: WorkspaceShellProps) {
   const { settings } = useSettings()
   const sidebarCollapsed = useWorkspaceStore((s) => s.sidebarCollapsed)
   const chatFocusMode = useWorkspaceStore((s) => s.chatFocusMode)
+  const chatPanelOpen = useWorkspaceStore((s) => s.chatPanelOpen)
+  const memoPanelOpen = useWorkspaceStore((s) => s.memoPanelOpen)
   const toggleSidebar = useWorkspaceStore((s) => s.toggleSidebar)
   const setSidebarCollapsed = useWorkspaceStore((s) => s.setSidebarCollapsed)
   const { onTouchStart, onTouchMove, onTouchEnd } = useSwipeNavigation()
@@ -252,6 +257,14 @@ export function WorkspaceShell({ children }: WorkspaceShellProps) {
   const hideChatSidebar = isOnChatRoute && chatFocusMode
   const showDesktopSidebarBackdrop =
     !isChromeFreeSurface && !isMobile && !isOnChatRoute && !sidebarCollapsed
+  const showDesktopSidebar =
+    !isChromeFreeSurface && !isMobile && !hideChatSidebar
+  // Right dock (memo or chat panel) participates in the grid so main/chat
+  // shrinks — same auto-scale contract as the left ChatSidebar.
+  const showDesktopRightPanel =
+    !isChromeFreeSurface &&
+    !isMobile &&
+    (memoPanelOpen || (!isOnChatRoute && chatPanelOpen))
 
   const isNewChat = activeFriendlyId === 'new'
 
@@ -406,16 +419,22 @@ export function WorkspaceShell({ children }: WorkspaceShellProps) {
           </div>
         )}
         <div
-          className={cn(
-            'grid h-full grid-cols-1 grid-rows-[minmax(0,1fr)] overflow-hidden',
-            hideChatSidebar || isChromeFreeSurface
-              ? 'md:grid-cols-1'
-              : 'md:grid-cols-[auto_1fr]',
-          )}
+          className="grid h-full grid-cols-1 grid-rows-[minmax(0,1fr)] overflow-hidden"
+          style={
+            !isMobile && showDesktopRightPanel
+              ? {
+                  gridTemplateColumns: showDesktopSidebar
+                    ? `auto minmax(0, 1fr) ${DESKTOP_MEMO_PANEL_WIDTH_PX}px`
+                    : `minmax(0, 1fr) ${DESKTOP_MEMO_PANEL_WIDTH_PX}px`,
+                }
+              : !isMobile && showDesktopSidebar
+                ? { gridTemplateColumns: 'auto minmax(0, 1fr)' }
+                : undefined
+          }
         >
           {/* Activity ticker bar */}
           {/* Persistent sidebar */}
-          {!isChromeFreeSurface && !isMobile && !hideChatSidebar && (
+          {showDesktopSidebar && (
             <div className="relative z-30">
               <ChatSidebar
                 activeFriendlyId={activeFriendlyId}
@@ -509,18 +528,17 @@ export function WorkspaceShell({ children }: WorkspaceShellProps) {
             </div>
           </main>
 
-          {/* Chat panel — visible on non-chat routes */}
-          {!isOnChatRoute && !isChromeFreeSurface && !isMobile && (
-              <Suspense fallback={null}>
-                <ChatPanel />
-              </Suspense>
-            )}
+          {/* Right dock — in-flow so main/chat auto-scales (memo ⊕ chat panel) */}
+          {showDesktopRightPanel && memoPanelOpen ? <MemoPanel /> : null}
+          {showDesktopRightPanel && !memoPanelOpen && !isOnChatRoute ? (
+            <Suspense fallback={null}>
+              <ChatPanel />
+            </Suspense>
+          ) : null}
         </div>
 
-        {/* Floating chat toggle — visible on non-chat routes */}
-        {!isChromeFreeSurface && !isOnChatRoute && !isMobile && (
-          <ChatPanelToggle />
-        )}
+        {/* Memo FAB — hidden while the docked panel is open */}
+        {!isChromeFreeSurface && !isMobile && <MemoPanelToggle />}
 
         {showDesktopSidebarBackdrop ? (
           <button

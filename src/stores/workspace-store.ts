@@ -11,6 +11,8 @@ type WorkspaceState = {
   chatPanelOpen: boolean
   /** Session key for the chat panel (defaults to 'main') */
   chatPanelSessionKey: string
+  /** Memo side panel (same dock pattern as chat panel; mutually exclusive) */
+  memoPanelOpen: boolean
   /** Mobile keyboard / composer focus — hides tab bar */
   mobileKeyboardOpen: boolean
   mobileKeyboardInset: number
@@ -25,6 +27,8 @@ type WorkspaceState = {
   toggleChatPanel: () => void
   setChatPanelOpen: (open: boolean) => void
   setChatPanelSessionKey: (key: string) => void
+  toggleMemoPanel: () => void
+  setMemoPanelOpen: (open: boolean) => void
   setMobileKeyboardOpen: (open: boolean) => void
   setMobileKeyboardInset: (inset: number) => void
   setMobileComposerFocused: (focused: boolean) => void
@@ -39,6 +43,7 @@ export const useWorkspaceStore = create<WorkspaceState>()(
       activeSubPage: null,
       chatPanelOpen: false,
       chatPanelSessionKey: 'main',
+      memoPanelOpen: false,
       mobileKeyboardOpen: false,
       mobileKeyboardInset: 0,
       mobileComposerFocused: false,
@@ -53,8 +58,30 @@ export const useWorkspaceStore = create<WorkspaceState>()(
         set((s) => ({ chatFocusMode: !s.chatFocusMode })),
       setChatFocusMode: (enabled) => set({ chatFocusMode: enabled }),
       setActiveSubPage: (page) => set({ activeSubPage: page }),
-      toggleChatPanel: () => set((s) => ({ chatPanelOpen: !s.chatPanelOpen })),
-      setChatPanelOpen: (open) => set({ chatPanelOpen: open }),
+      toggleChatPanel: () =>
+        set((s) =>
+          s.chatPanelOpen
+            ? { chatPanelOpen: false }
+            : { chatPanelOpen: true, memoPanelOpen: false },
+        ),
+      setChatPanelOpen: (open) =>
+        set(
+          open
+            ? { chatPanelOpen: true, memoPanelOpen: false }
+            : { chatPanelOpen: false },
+        ),
+      toggleMemoPanel: () =>
+        set((s) =>
+          s.memoPanelOpen
+            ? { memoPanelOpen: false }
+            : { memoPanelOpen: true, chatPanelOpen: false },
+        ),
+      setMemoPanelOpen: (open) =>
+        set(
+          open
+            ? { memoPanelOpen: true, chatPanelOpen: false }
+            : { memoPanelOpen: false },
+        ),
       setMobileKeyboardOpen: (open) => set({ mobileKeyboardOpen: open }),
       setMobileKeyboardInset: (inset) => set({ mobileKeyboardInset: inset }),
       setMobileComposerFocused: (focused) =>
