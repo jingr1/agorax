@@ -67,11 +67,19 @@ AgentSessionEngine
 | --- | --- | --- |
 | 开 turn / busy / settling | Gateway SSE → adapter → Engine overlay；thinking/tool **必须在 busy 期写入 live host**（Activity 不得等 settle 才首秀） | `mergeHermesHistoryWhileBusy` / RQ history 并入桶（曾导致跨 turn length-win）；用 Workspace Stop UUID 当 `assistant:<uuid>` host |
 | Idle（已 settled） | Tutti `session/reconcile`：`authoritativeMessages` + `requiredHistoryRevision` fence → `historyAuthoritativeSnapshotReceived` | 用过期 RQ cache 在 `turnBusy=false` 时整页灌桶；history↔live length-win；gateway `msg-*` 当 Agorax 展示 |
-| Settle | SSE `done.message`；daemon persist（含 toolcall 行）后 `done.historyRevision` 触发权威 reconcile（revision 不稳 retry）；replace **静默对齐**，不负责 Activity 首帧 | settle 后再拉 `/api/history` 补洞 stamp；无 fence 的 RQ replace |
+| Settle | SSE `done.message` 即终稿并关流；**daemon persist 在 done 之后旁路**（不阻塞 EOF/busy）；若 done 带 `historyRevision` 才权威 reconcile fence；无 revision 不 authoritative-replace | settle 后再拉 `/api/history` 补洞 stamp；无 fence 的 RQ replace；把 persist 放回 done 关键路径 |
 
 **Run id 合同：** `send-stream` 的 Workspace UUID 仅绑定 Stop/Abort；SSE `started` **不**把它当作 `runId`。Durable host 只在 gateway `run_*`（`isHermesDurableRunId`）出现后分配；此前 thinking/text 在 adapter 内缓冲，拿到 `run_*` 后一次性 flush 到 `assistant:<runId>` / `:thinking`，busy 期即可画 Activity。
 
-`send-stream` 经 daemon `POST …/hermes-bridge/sessions/:id/activity` 把强 id 写入 `workspace_agent_messages`（需 `AGORAX_MANAGED_AGENT_URL`）。**Gateway / `state.db` = 执行；daemon `agent.db` = 展示。** 已有 `agorax_run_mapping` 的会话：**不回退** gateway/`state.db` 当展示 SoT。打开 `/api/history` 或 Engine reconcile 读路径时，若 daemon 空页或相对 `state.db` 缺 user 回合，先懒 import（`ensureHermesDaemonBackfill`）再只返回 daemon 页；import 失败仍返回当前 daemon（可空），不改双源展示。纯 CLI/`state.db`（无 mapping）标 `external`，弱 id 只读。`collab.db` `hermes_canonical_*` 仅为迁移期只读回退，不再写入。Gateway compaction 只影响执行上下文。
+`send-stream` 经 daemon `POST …/hermes-bridge/sessions/:id/activity` 把强 id 写入 `workspace_agent_messages`（需 `AGORAX_MANAGED_AGENT_URL`）。**核心边界：Gateway + `state.db` = 执行面；daemon `agent.db` = 展示归档面（不充当 Hermes live turn 状态机权威）**：
+
+- **单次终态旁路归档（零 live 槽位毒化）**：`send-stream` 取消开 turn 时的 `phase='running'` 异步写入，改为在所有终态出口（`run.completed` / `error` / 超时 / 异常 / disconnect）**先发 SSE 终态帧并关流，再单次幂等旁路归档**（`settled: true`）。Go daemon `hermes_bridge.go` 对该路由只落 `TurnPhaseSettled`，并在写入前自动收敛同 session 下遗留的 stale non-settled turn，杜绝 `already has live turn` 400 与刷新后僵尸 `activeTurn`。
+- **高性能 Backfill（Watermark Fast Path + 1-Shot Batch Import）**：`agorax_run_mapping` 持久化 `profile_name`（`O(1)` 直达 `hermes:<profile>`，旧行命中后自愈回写）。打开映射会话时先做轻量 SQLite 水位查询（`COUNT / userCount / MAX(id)`，不读正文/工具大字段）；命中内存 LRU 水位缓存则零正文读、零正则 strip、零 HTTP POST 直接返回；确有缺口时，通过 `batchImport: true` **单次 HTTP POST** 批量写入全部缺失 turn + 消息，消除 `O(N turns)` 串行往返。
+- **前端单路 Engine Reconcile + SSE 终态即收口**：
+  - `parseSseStream` 收到 `event: done` 或 `event: error` 后立即 `reader.cancel()` 退出循环并结算 `turnBusy=false`，不再死等 HTTP/TCP EOF（防止服务端 `finally` 或长连接代理锁死前端）。
+  - Hermes 1:1 前端关闭非 Portable 的 React Query `/api/history` 双拉与 20s/60s 轮询，也关闭 `waitingForResponse` 锁、5s/10s failsafe 及 2.5s/5s 周期 `active-run` 轮询；历史统一走 `/api/hermes/engine/session/:id/{detail,messages}`（默认页大小 `500`）。
+  - 无 mapping 的纯 CLI / Swarm 外部 `state.db` 会话由 Engine `detail`/`messages` 端点直接投影为只读 `AgentActivityDurableMessage[]`（标 `external: true`），不再 404 回退第二条读路径。
+- `collab.db` `hermes_canonical_*` 仅为迁移期只读回退，不再写入。Gateway compaction 只影响执行上下文。
 
 ### 2.2 Adapter 职责
 
@@ -85,7 +93,7 @@ AgentSessionEngine
 
 - 成功 `done` → `turn_update` `phase=settling`（`activeTurnId` 保持；composer busy / fold 仍开）
 - commandPort 在 settling 内：用 SSE `done.message` 作为终稿；**禁止**再拉 `/api/history` 做 length-win stamp（见 `shouldFetchHistoryForSettle` ≡ false）
-- daemon `hermes-bridge` 在 done 前 **await** 写入并带上 `historyRevision`；随后 `session/reconcileRequested`（`authoritativeMessages` + `requiredHistoryRevision`）经 `createAgentActivitySessionReconcileExecutor` fence 后才 `historyAuthoritativeSnapshotReceived`
+- daemon `hermes-bridge` **不得**阻塞 `done`/关流：persist 在宣告完成之后 fire-and-forget。`done.historyRevision` 仅在仍随 done 下发时用于权威 reconcile fence；无 revision 时靠 `done.message` stamp + 懒 backfill，不因 bridge 慢/挂/400 卡住 Engine `turnBusy`
 - `error` / failed / interrupted `done` → 直接 `phase=settled`
 - Composer busy 跟 `phase !== settled`（见 `selectHermesChatState`）
 - **禁止**在成功 `done` 瞬间开输入框（须等 settled）
@@ -127,6 +135,7 @@ Workspace 侧（或 collab.db）维护稳定映射，避免把 gateway id 直接
 | `gatewaySessionId` | Hermes gateway session key（可空直至 Create） |
 | `assignmentId` | Swarm assignment id（仅 Phase 3+；可空） |
 | `hermesRunId` | gateway / send-stream run id（可空） |
+| `profileName` | 所属 Hermes profile 名（`O(1)` 定位 `hermes:<profile>`，旧行命中后自愈回写） |
 | `bridgeKind` | 恒为 `hermes-native` |
 | `updatedAtUnixMs` | 映射行更新时间 |
 

@@ -24,7 +24,7 @@ export interface CreateHermesSessionReconcilePortInput {
   maxPages?: number
 }
 
-export const HERMES_RECONCILE_DEFAULT_PAGE_LIMIT = 100
+export const HERMES_RECONCILE_DEFAULT_PAGE_LIMIT = 500
 export const HERMES_RECONCILE_DEFAULT_MAX_PAGES = 1_000
 
 export function hermesSessionDetailUrl(
@@ -58,7 +58,7 @@ export function createHermesSessionReconcilePort(
   const maxPages = input.maxPages ?? HERMES_RECONCILE_DEFAULT_MAX_PAGES
 
   return {
-    async getSessionDetail({ agentSessionId, projection, signal }) {
+    async getSessionDetail({ agentSessionId, projection, signal, workspaceId }) {
       const response = await fetchImpl(
         hermesSessionDetailUrl(agentSessionId, profileName),
         { signal },
@@ -74,8 +74,18 @@ export function createHermesSessionReconcilePort(
       if (!isSessionDetailSnapshotLike(detail)) {
         throw new Error('Hermes session detail returned an invalid snapshot')
       }
+      const targetWorkspaceId = workspaceId?.trim() || profileName
       return {
         ...detail,
+        workspaceId: targetWorkspaceId,
+        session: {
+          ...detail.session,
+          workspaceId: targetWorkspaceId,
+        },
+        childSessions: detail.childSessions.map((child) => ({
+          ...child,
+          workspaceId: targetWorkspaceId,
+        })),
         projection,
         lifecycleCapabilitiesProjected: projection === 'authoritative',
       }
@@ -88,13 +98,19 @@ export function createHermesSessionReconcilePort(
       limit,
       order,
       signal,
+      workspaceId,
     }) {
+      const targetWorkspaceId = workspaceId?.trim() || profileName
       const floorVersion = normalizeVersion(afterVersion)
-      const history = await loadMessageHistory(
+      const rawHistory = await loadMessageHistory(
         agentSessionId,
         floorVersion,
         signal,
       )
+      const history = rawHistory.map((message) => ({
+        ...message,
+        workspaceId: targetWorkspaceId,
+      }))
       const latestVersion = history.reduce(
         (latest, message) =>
           Math.max(latest, normalizeVersion(messageVersion(message))),

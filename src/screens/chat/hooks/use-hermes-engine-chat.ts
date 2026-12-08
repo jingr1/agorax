@@ -14,6 +14,8 @@ import {
   canonicalInteractionKey,
   selectEngineInteractionResponse,
   selectEngineInteractionsForSession,
+  selectEngineSessionDetailHydrated,
+  selectEngineSessionDetailLoading,
   selectSessionIsSubmitting,
   selectSessionMessages,
   type InteractionResponseState,
@@ -242,6 +244,13 @@ export function useHermesEngineChatState(input: {
     chatState.latestTurn?.turnId,
   ])
 
+  const reconcileLoading = agentSessionId
+    ? selectEngineSessionDetailLoading(engineSnapshot, agentSessionId)
+    : false
+  const reconcileHydrated = agentSessionId
+    ? selectEngineSessionDetailHydrated(engineSnapshot, agentSessionId)
+    : false
+
   return {
     runtime,
     chatState,
@@ -249,5 +258,7 @@ export function useHermesEngineChatState(input: {
     overlayEpoch,
     interactionResponses,
     respondToInteraction,
+    reconcileLoading,
+    reconcileHydrated,
   }
 }

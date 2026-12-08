@@ -135,31 +135,19 @@ function ChatRoute() {
     }
   }, [isNewChat, queryClient])
 
-  // Prefetch history while the chat chunk is still downloading so the first
-  // ChatScreen paint often already has messages (no second skeleton wait).
-  // When daemon rows live under another Hermes profile (deep link while
-  // activeAgentId is still default), switch agent/profile before hydrate so
-  // empty reconcile hits the owning hermes:<profile> workspace once.
+  // Deep link profile resolution: probe lightweight Engine session detail
+  // (never full /api/history) so deep links arriving under the wrong active
+  // profile switch agent/profile before Engine hydrate runs.
   useEffect(() => {
     if (isNewChat || !activeFriendlyId || activeFriendlyId === 'main') return
     let cancelled = false
-    const historyKey = chatQueryKeys.history(activeFriendlyId, activeFriendlyId)
-    void queryClient
-      .prefetchQuery({
-        queryKey: historyKey,
-        queryFn: () =>
-          fetchHistory({
-            sessionKey: activeFriendlyId,
-            friendlyId: activeFriendlyId,
-            profile: activeProfileName,
-          }),
-        staleTime: 10_000,
-      })
-      .then(() => {
+    const params = new URLSearchParams({ profile: activeProfileName })
+    void fetch(
+      `/api/hermes/engine/session/${encodeURIComponent(activeFriendlyId)}/detail?${params}`,
+    )
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { resolvedProfile?: string } | null) => {
         if (cancelled) return
-        const data = queryClient.getQueryData<{
-          resolvedProfile?: string
-        }>(historyKey)
         const resolved = data?.resolvedProfile?.trim()
         if (!resolved || resolved === activeProfileName) return
 

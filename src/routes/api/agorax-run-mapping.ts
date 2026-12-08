@@ -68,6 +68,10 @@ export const Route = createFileRoute('/api/agorax-run-mapping')({
             typeof body?.hermesRunId === 'string'
               ? body.hermesRunId.trim() || null
               : null,
+          profileName:
+            typeof body?.profileName === 'string'
+              ? body.profileName.trim() || null
+              : null,
           bridgeKind: 'hermes-native',
           updatedAtUnixMs: Date.now(),
         })

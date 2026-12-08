@@ -81,21 +81,12 @@ function formatUpdatedAt(updatedAt?: number): string {
 }
 
 function prefetchSessionHistory(
-  queryClient: ReturnType<typeof useQueryClient>,
-  profileName: string,
-  sessionId: string,
+  _queryClient: ReturnType<typeof useQueryClient>,
+  _profileName: string,
+  _sessionId: string,
 ) {
-  if (!sessionId || sessionId === 'new') return
-  void queryClient.prefetchQuery({
-    queryKey: chatQueryKeys.history(sessionId, sessionId),
-    queryFn: () =>
-      fetchHistory({
-        sessionKey: sessionId,
-        friendlyId: sessionId,
-        profile: profileName,
-      }),
-    staleTime: 10_000,
-  })
+  // Hermes 1:1 reads history solely through Engine Reconcile; skip legacy RQ
+  // /api/history prefetch.
 }
 
 export function MobileSessionsPanel({

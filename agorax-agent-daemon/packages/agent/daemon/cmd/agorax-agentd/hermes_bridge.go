@@ -10,8 +10,10 @@ import (
 )
 
 // Hermes bridge: Gateway remains the execution surface; daemon agent.db owns
-// display-canonical Session/Turn/Message rows (Managed-homologous identity).
-// Workspace send-stream reports strong-id Activity here after SSE frames.
+// display-canonical Session/Turn/Message archive rows (Managed-homologous
+// identity). Hermes live turn state lives on Gateway/SSE, so bridge writes
+// never leave live non-settled turns that could poison future turns with 400
+// "already has live turn" or show a zombie activeTurn after reload.
 
 type hermesBridgeMessage struct {
 	MessageID         string         `json:"messageId"`
@@ -31,7 +33,28 @@ type hermesBridgeActivityRequest struct {
 	TurnID            string                `json:"turnId"`
 	Phase             string                `json:"phase"`
 	Outcome           string                `json:"outcome"`
+	BatchImport       bool                  `json:"batchImport"`
 	Messages          []hermesBridgeMessage `json:"messages"`
+}
+
+type hermesTurnArchiveSpec struct {
+	turnID           string
+	outcome          string
+	startedAtUnixMS  int64
+	occurredAtUnixMS int64
+}
+
+func normalizeHermesBridgeOutcome(outcome string) string {
+	switch strings.TrimSpace(outcome) {
+	case storesqlite.TurnOutcomeFailed:
+		return storesqlite.TurnOutcomeFailed
+	case storesqlite.TurnOutcomeCanceled:
+		return storesqlite.TurnOutcomeCanceled
+	case storesqlite.TurnOutcomeInterrupted:
+		return storesqlite.TurnOutcomeInterrupted
+	default:
+		return storesqlite.TurnOutcomeCompleted
+	}
 }
 
 func handleHermesBridgeActivity(store *storesqlite.Store) http.HandlerFunc {
@@ -55,19 +78,16 @@ func handleHermesBridgeActivity(store *storesqlite.Store) http.HandlerFunc {
 			writeJSON(response, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
+		ctx := request.Context()
 		now := time.Now().UnixMilli()
 		providerSessionID := strings.TrimSpace(input.ProviderSessionID)
 		if providerSessionID == "" {
 			providerSessionID = agentSessionID
 		}
 		turnID := strings.TrimSpace(input.TurnID)
-		phase := strings.TrimSpace(input.Phase)
-		if phase == "" {
-			phase = storesqlite.TurnPhaseRunning
-		}
-		outcome := strings.TrimSpace(input.Outcome)
+		outcome := normalizeHermesBridgeOutcome(input.Outcome)
 
-		if _, err := store.ReportSessionState(request.Context(), storesqlite.SessionStateReport{
+		if _, err := store.ReportSessionState(ctx, storesqlite.SessionStateReport{
 			WorkspaceID:       workspaceID,
 			AgentSessionID:    agentSessionID,
 			AgentTargetID:     "hermes-native",
@@ -81,30 +101,68 @@ func handleHermesBridgeActivity(store *storesqlite.Store) http.HandlerFunc {
 			return
 		}
 
-		if turnID != "" {
-			transition := storesqlite.TurnTransition{
+		// Self-heal any legacy/stale non-settled Hermes turns so a prior crash
+		// or aborted turn can never poison this session with "already has live
+		// turn" 400 or leave a zombie activeTurn on reload.
+		existingTurns, err := store.ListSessionTurns(ctx, workspaceID, agentSessionID)
+		if err != nil {
+			writeJSON(response, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+			return
+		}
+		settledExisting := make(map[string]struct{}, len(existingTurns))
+		for _, existing := range existingTurns {
+			if existing.Phase == storesqlite.TurnPhaseSettled {
+				settledExisting[existing.TurnID] = struct{}{}
+				continue
+			}
+			staleOutcome := storesqlite.TurnOutcomeInterrupted
+			if existing.TurnID == turnID && turnID != "" {
+				staleOutcome = outcome
+			}
+			if _, _, err := store.RecordTurnTransition(ctx, storesqlite.TurnTransition{
 				WorkspaceID:      workspaceID,
 				AgentSessionID:   agentSessionID,
-				TurnID:           turnID,
-				Phase:            phase,
-				Outcome:          outcome,
+				TurnID:           existing.TurnID,
+				Phase:            storesqlite.TurnPhaseSettled,
+				Outcome:          staleOutcome,
 				Origin:           storesqlite.TurnOriginUserPrompt,
 				OccurredAtUnixMS: now,
-				StartedAtUnixMS:  now,
-			}
-			if phase == storesqlite.TurnPhaseSettled {
-				transition.SettledAtUnixMS = now
-				if transition.Outcome == "" {
-					transition.Outcome = storesqlite.TurnOutcomeCompleted
-				}
-			}
-			if _, _, err := store.RecordTurnTransition(request.Context(), transition); err != nil {
+				StartedAtUnixMS:  existing.StartedAtUnixMS,
+				SettledAtUnixMS:  now,
+			}); err != nil {
 				writeJSON(response, http.StatusBadRequest, map[string]string{"error": err.Error()})
 				return
 			}
+			settledExisting[existing.TurnID] = struct{}{}
 		}
 
 		updates := make([]storesqlite.MessageUpdate, 0, len(input.Messages))
+		turnOrder := make([]string, 0, 8)
+		turnSpecs := make(map[string]*hermesTurnArchiveSpec, 8)
+		ensureTurnSpec := func(tid string, occurred int64, turnOutcome string) {
+			if tid == "" {
+				return
+			}
+			spec, ok := turnSpecs[tid]
+			if !ok {
+				spec = &hermesTurnArchiveSpec{
+					turnID:           tid,
+					outcome:          turnOutcome,
+					startedAtUnixMS:  occurred,
+					occurredAtUnixMS: occurred,
+				}
+				turnSpecs[tid] = spec
+				turnOrder = append(turnOrder, tid)
+				return
+			}
+			if occurred > 0 && (spec.startedAtUnixMS <= 0 || occurred < spec.startedAtUnixMS) {
+				spec.startedAtUnixMS = occurred
+			}
+			if occurred > spec.occurredAtUnixMS {
+				spec.occurredAtUnixMS = occurred
+			}
+		}
+
 		for _, message := range input.Messages {
 			messageID := strings.TrimSpace(message.MessageID)
 			if messageID == "" {
@@ -141,12 +199,52 @@ func handleHermesBridgeActivity(store *storesqlite.Store) http.HandlerFunc {
 				StartedAtUnixMS:   message.StartedAtUnixMS,
 				CompletedAtUnixMS: message.CompletedAtUnixMS,
 			})
+			if input.BatchImport || turnID == "" {
+				ensureTurnSpec(msgTurn, occurred, storesqlite.TurnOutcomeCompleted)
+			}
+		}
+
+		if turnID != "" && !input.BatchImport {
+			ensureTurnSpec(turnID, now, outcome)
+		}
+
+		// Record all settled turns first (ReportSessionMessages validates turn
+		// existence), then persist all messages in one SQLite transaction.
+		settledTurns := 0
+		for _, tid := range turnOrder {
+			if _, already := settledExisting[tid]; already {
+				continue
+			}
+			spec := turnSpecs[tid]
+			ts := spec.occurredAtUnixMS
+			if ts <= 0 {
+				ts = now
+			}
+			started := spec.startedAtUnixMS
+			if started <= 0 {
+				started = ts
+			}
+			if _, _, err := store.RecordTurnTransition(ctx, storesqlite.TurnTransition{
+				WorkspaceID:      workspaceID,
+				AgentSessionID:   agentSessionID,
+				TurnID:           tid,
+				Phase:            storesqlite.TurnPhaseSettled,
+				Outcome:          spec.outcome,
+				Origin:           storesqlite.TurnOriginUserPrompt,
+				OccurredAtUnixMS: ts,
+				StartedAtUnixMS:  started,
+				SettledAtUnixMS:  ts,
+			}); err != nil {
+				writeJSON(response, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+			settledTurns++
 		}
 
 		latestVersion := uint64(0)
 		accepted := 0
 		if len(updates) > 0 {
-			result, err := store.ReportSessionMessages(request.Context(), storesqlite.SessionMessageReport{
+			result, err := store.ReportSessionMessages(ctx, storesqlite.SessionMessageReport{
 				WorkspaceID:    workspaceID,
 				AgentSessionID: agentSessionID,
 				Origin:         "runtime",
@@ -166,6 +264,7 @@ func handleHermesBridgeActivity(store *storesqlite.Store) http.HandlerFunc {
 			"agentSessionId": agentSessionID,
 			"acceptedCount":  accepted,
 			"latestVersion":  latestVersion,
+			"settledTurns":   settledTurns,
 		})
 	}
 }

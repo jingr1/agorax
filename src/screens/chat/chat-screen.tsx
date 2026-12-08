@@ -436,6 +436,9 @@ export function ChatScreen({
     historyRefetchInterval:
       sseConnectionState === 'connected' ? 60_000 : 20_000,
     portableMode: isPortableMode,
+    // Hermes 1:1 uses single-path Engine Reconcile (/api/hermes/engine/session/:id/*).
+    // Disable React Query /api/history fetches and 20s/60s polling.
+    disableServerFetch: !isPortableMode,
     // Must match Engine / hermes-bridge persist workspace (`hermes:<profile>`).
     // activeProfile alone can lag workspaceProfile and make mapped history
     // fail-closed empty after refresh on newly created sessions.
@@ -443,17 +446,16 @@ export function ChatScreen({
     sessionVerified,
   })
 
-  // Skeleton / gateway-deferral gate — defined early so models/composer don't
-  // race history on a cold gateway. Skip for /chat/new: history query is
-  // disabled there but stays isPending with no data, which would trap the UI
-  // in the skeleton forever instead of ChatEmptyState.
-  const historyLoading =
-    !isNewChat &&
-    (isRedirecting ||
-      (!historyQuery.data &&
-        (historyQuery.isPending ||
-          historyQuery.isLoading ||
-          historyQuery.isFetching)))
+  // Pre-Engine deferral gate (models/config queries above Engine hook).
+  // When RQ /api/history is disabled (Hermes 1:1), never block on RQ isPending.
+  const historyQueryLoading = isPortableMode
+    ? !isNewChat &&
+      (isRedirecting ||
+        (!historyQuery.data &&
+          (historyQuery.isPending ||
+            historyQuery.isLoading ||
+            historyQuery.isFetching)))
+    : !isNewChat && isRedirecting
 
   // --- Waiting state management (Issue #43 + #449) ---
   // resolvedSessionKey is now available (defined above from useChatHistory).
@@ -502,6 +504,9 @@ export function ChatScreen({
   )
 
   const waitingForResponse = useMemo(() => {
+    // Hermes 1:1 busy is driven solely by Engine turnBusy + SSE terminal frame.
+    // Never overlay sessionStorage waitingForResponse recovery locks.
+    if (!isPortableMode) return false
     const key = sessionKeyForWaiting.current
     if (!key) {
       return (
@@ -521,22 +526,26 @@ export function ChatScreen({
     }
 
     return storeWaiting.has(key)
-  }, [storeWaiting, activeRunCheckDone, pendingSessionIdentity])
+  }, [isPortableMode, storeWaiting, activeRunCheckDone, pendingSessionIdentity])
 
-  const setWaitingForResponse = useCallback((waiting: boolean) => {
-    const store = useChatStore.getState()
-    const key = sessionKeyForWaiting.current
-    if (!key) return
-    if (waiting) {
-      store.setSessionWaiting(key)
-    } else {
-      store.clearSessionWaiting(key)
-    }
-  }, [])
+  const setWaitingForResponse = useCallback(
+    (waiting: boolean) => {
+      if (!isPortableMode) return
+      const store = useChatStore.getState()
+      const key = sessionKeyForWaiting.current
+      if (!key) return
+      if (waiting) {
+        store.setSessionWaiting(key)
+      } else {
+        store.clearSessionWaiting(key)
+      }
+    },
+    [isPortableMode],
+  )
   // verification before showing thinking (Issue #449).
   useEffect(() => {
     const currentSessionKey = resolvedSessionKey
-    if (!currentSessionKey || isNewChat) return
+    if (!isPortableMode || !currentSessionKey || isNewChat) return
     const store = useChatStore.getState()
     if (store.isSessionWaiting(currentSessionKey)) {
       pendingVerifySessionKeyRef.current = currentSessionKey
@@ -546,15 +555,17 @@ export function ChatScreen({
       pendingVerifySessionKeyRef.current = undefined
       setActiveRunCheckDone(true)
     }
-  }, [resolvedSessionKey, isNewChat])
+  }, [isPortableMode, resolvedSessionKey, isNewChat])
 
-  // Remount reconcile: clear orphan waiting/streaming when server has no live
-  // run. Never setSessionWaiting here — busy is Engine turnBusy; waiting is
-  // send/recovery latch only (arms settle probes, not Working).
+  // Remount reconcile: one-shot mount check to clear orphan streaming state
+  // when server has no live run. Periodic 2.5s/5s active-run polling is off
+  // for Hermes 1:1.
   useActiveRunCheck({
     sessionKey: resolvedSessionKey ?? '',
     enabled:
-      !isNewChat && Boolean(resolvedSessionKey) && historyQuery.isSuccess,
+      !isNewChat &&
+      Boolean(resolvedSessionKey) &&
+      (isPortableMode ? historyQuery.isSuccess : true),
     onCheckComplete: useCallback(() => {
       setActiveRunCheckDone(true)
     }, []),
@@ -584,6 +595,7 @@ export function ChatScreen({
     friendlyId: portableChatFriendlyId,
     historyMessages,
     portableMode: isPortableMode,
+    disableHistoryBackfill: !isPortableMode,
     enabled:
       // Always enable for new chats in portable mode (no sessions API to resolve).
       // In enhanced mode, wait for session resolution before subscribing.
@@ -830,18 +842,18 @@ export function ChatScreen({
 
   const clearTimerRef = useRef<number | null>(null)
 
-  // Failsafe: clear after done event + 10s if response never shows in display
+  // Portable-only failsafes (Hermes 1:1 settles immediately on SSE done/error
+  // inside Engine parseSseStream — no 5s/10s timers or periodic active-run polling).
   useEffect(() => {
+    if (!isPortableMode) return
     if (lastCompletedRunAt && waitingForResponse) {
       const timer = window.setTimeout(() => streamFinish(), 10000)
       return () => window.clearTimeout(timer)
     }
-  }, [lastCompletedRunAt, waitingForResponse, streamFinish])
+  }, [isPortableMode, lastCompletedRunAt, waitingForResponse, streamFinish])
 
-  // Hard failsafe: if waiting for 5s+ and SSE missed the done event, refetch
-  // history only when there is no final assistant text (thinking-only ≠ complete).
   useEffect(() => {
-    if (!waitingForResponse) return
+    if (!isPortableMode || !waitingForResponse) return
     const fallback = window.setTimeout(() => {
       if (localIsStreamingRef.current) return
       const key = resolvedSessionKey || sessionKeyForHistory
@@ -856,25 +868,15 @@ export function ChatScreen({
       refreshHistoryRef.current()
     }, 5000)
     return () => window.clearTimeout(fallback)
-  }, [waitingForResponse, resolvedSessionKey, sessionKeyForHistory])
+  }, [isPortableMode, waitingForResponse, resolvedSessionKey, sessionKeyForHistory])
 
-  // Settle probe (recovery latch only): while send-path waiting is set, probe
-  // active-run even if SSE reports connected. After gateway interrupt the run
-  // is often already gone and no `done` arrives — without this, waiting stuck
-  // until the 120s failsafe. Does not drive Working (hermesTurnBusy = Engine).
-  // Never abort while localIsStreaming — active-run can lag/miss during a live
-  // Hermes turn; aborting there surfaced "This operation was aborted" and
-  // cleared the open-turn nonce so follow-ups stacked on a still-live daemon turn.
   useEffect(() => {
-    if (!waitingForResponse || !resolvedSessionKey) return
+    if (!isPortableMode || !waitingForResponse || !resolvedSessionKey) return
 
     let missingRunCount = 0
     let cancelled = false
 
     async function probeActiveRun() {
-      // Skip only while this tab's AbortController is still live. Do not treat
-      // leftover Zustand streamingState as "still running" — that deadlocks
-      // Stop after remount/handoff when the server run is already gone.
       if (localIsStreamingRef.current) {
         missingRunCount = 0
         return
@@ -893,14 +895,11 @@ export function ChatScreen({
         )
         if (decision === 'keep') {
           missingRunCount = 0
-          // Still registered — only poll history when final assistant text is
-          // missing (thinking-only must not skip refetch).
           if (!hasLiveWriteThrough) refreshHistoryRef.current()
           return
         }
         if (decision === 'missing') {
           missingRunCount += 1
-          // Allow ~one registration lag window (2 probes) before settling.
           if (missingRunCount < 2) {
             if (!hasLiveWriteThrough) refreshHistoryRef.current()
             return
@@ -928,17 +927,7 @@ export function ChatScreen({
       window.clearTimeout(initial)
       window.clearInterval(interval)
     }
-  }, [waitingForResponse, resolvedSessionKey, streamFinish])
-
-  useAutoSessionTitle({
-    friendlyId: activeFriendlyId,
-    sessionKey: resolvedSessionKey,
-    activeSession,
-    messages: historyMessages,
-    messageCount,
-    enabled:
-      !isNewChat && Boolean(resolvedSessionKey) && historyQuery.isSuccess,
-  })
+  }, [isPortableMode, waitingForResponse, resolvedSessionKey, streamFinish])
 
   // Per-agent catalog (Hermes profile / managed runtime). Never fall back to
   // global `/api/models` — that path 401s against the gateway pool and leaves
@@ -999,8 +988,8 @@ export function ChatScreen({
         return ''
       }
     },
-    enabled: !historyLoading,
-    refetchInterval: historyLoading ? false : 30_000,
+    enabled: !historyQueryLoading,
+    refetchInterval: historyQueryLoading ? false : 30_000,
     retry: false,
   })
 
@@ -1035,7 +1024,7 @@ export function ChatScreen({
         return 'medium'
       }
     },
-    enabled: !historyLoading,
+    enabled: !historyQueryLoading,
     staleTime: 10 * 60 * 1000,
     retry: false,
   })
@@ -1124,16 +1113,6 @@ export function ChatScreen({
     },
     [activeFriendlyId],
   )
-
-  const { suggestion, dismiss, dismissForSession } = useModelSuggestions({
-    currentModel, // Real model from session-status (fail closed if empty)
-    sessionKey: resolvedSessionKey || 'main',
-    messages: historyMessages.map((m: ChatMessage) => ({
-      role: m.role as 'user' | 'assistant',
-      content: textFromMessage(m),
-    })) as any,
-    availableModels: availableModelIds,
-  })
 
   const {
     isStreaming: localIsStreaming,
@@ -1400,13 +1379,15 @@ export function ChatScreen({
     workspaceProfileName,
   ])
 
-  // Phase D: list + busy from Engine (+ submitting overlay). History reconciles
-  // into Engine when idle — UI no longer dual-merges history ⊕ chat-store.
-  // waitingForResponse / pendingGeneration are recovery-only — never UI busy.
+  // Phase D: list + busy + history from Engine (single read path via Engine
+  // Reconcile for Hermes 1:1; Portable keeps RQ/localStorage history).
   const {
+    runtime: hermesEngineRuntime,
     chatState: hermesEngineChat,
     interactionResponses: hermesInteractionResponses,
     respondToInteraction: respondHermesInteraction,
+    reconcileLoading: hermesReconcileLoading,
+    reconcileHydrated: hermesReconcileHydrated,
   } = useHermesEngineChatState({
     workspaceId: workspaceProfileName || activeProfileName || 'default',
     agentSessionId: resolvedSessionKey,
@@ -1414,8 +1395,68 @@ export function ChatScreen({
     // Keep chrome turnOpen aligned with Stop busy. localIsStreaming alone used
     // to leave turnBusy/streamingMessageId false/null while Stop still busy.
     isSubmitting: sending || localIsStreaming,
-    historyMessages,
-    historyReady: historyQuery.isSuccess || historyMessages.length > 0,
+    historyMessages: isPortableMode ? historyMessages : undefined,
+    historyReady: isPortableMode
+      ? historyQuery.isSuccess || historyMessages.length > 0
+      : !isNewChat &&
+        !isRedirecting &&
+        Boolean(resolvedSessionKey) &&
+        resolvedSessionKey !== 'new',
+  })
+
+  // Unified history loading & downstream consumers (Engine for Hermes 1:1, RQ for Portable).
+  const historyLoading = isPortableMode
+    ? historyQueryLoading
+    : !isNewChat &&
+      (isRedirecting ||
+        (hermesReconcileLoading && hermesEngineChat.messages.length === 0))
+
+  const effectiveHistoryMessages = isPortableMode
+    ? historyMessages
+    : hermesEngineChat.messages
+
+  const effectiveMessageCount = useMemo(() => {
+    if (isPortableMode) return messageCount
+    return hermesEngineChat.messages.filter((message) => {
+      if (message.role !== 'user' && message.role !== 'assistant') return false
+      return Boolean(textFromMessage(message))
+    }).length
+  }, [isPortableMode, messageCount, hermesEngineChat.messages])
+
+  if (!isPortableMode) {
+    refreshHistoryRef.current = function refreshHermesEngineHistory() {
+      const sid = resolvedSessionKey || sessionKeyForHistory || ''
+      if (!sid || sid === 'new' || sid === 'main') return
+      hermesEngineRuntime.requestSessionReconcile(sid, {
+        authoritativeMessages: true,
+        needsMessages: true,
+        needsState: true,
+      })
+    }
+  }
+
+  useAutoSessionTitle({
+    friendlyId: activeFriendlyId,
+    sessionKey: resolvedSessionKey,
+    activeSession,
+    messages: effectiveHistoryMessages,
+    messageCount: effectiveMessageCount,
+    enabled:
+      !isNewChat &&
+      Boolean(resolvedSessionKey) &&
+      (isPortableMode
+        ? historyQuery.isSuccess
+        : hermesReconcileHydrated || hermesEngineChat.messages.length > 0),
+  })
+
+  const { suggestion, dismiss, dismissForSession } = useModelSuggestions({
+    currentModel, // Real model from session-status (fail closed if empty)
+    sessionKey: resolvedSessionKey || 'main',
+    messages: effectiveHistoryMessages.map((m: ChatMessage) => ({
+      role: m.role as 'user' | 'assistant',
+      content: textFromMessage(m),
+    })) as any,
+    availableModels: availableModelIds,
   })
   const hermesPendingInteractions = hermesEngineChat.interactions
   const hermesTurnBusy = hermesEngineChat.turnBusy
@@ -3245,7 +3286,7 @@ export function ChatScreen({
               canSteer,
               queuedCount,
               onClearQueue: handleClearQueue,
-              contextRefreshToken: `${resolvedSessionKey || activeSessionKey || 'new'}:${lastCompletedRunAt}:${sending ? 1 : 0}:${waitingForResponse ? 1 : 0}`,
+              contextRefreshToken: `${resolvedSessionKey || activeSessionKey || 'new'}:${lastCompletedRunAt}:${sending ? 1 : 0}:${hermesTurnBusy ? 1 : 0}:${waitingForResponse ? 1 : 0}`,
               sessionKey: isNewChat
                 ? undefined
                 : forcedSessionKey ||

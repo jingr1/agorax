@@ -1142,4 +1142,220 @@ describe('hermes-agent-engine', () => {
     coordinator.dispose()
     engine.dispose()
   })
+
+  it('settles immediately on SSE done even when server keeps HTTP stream open', async () => {
+    const encoder = new TextEncoder()
+    let streamCancelled = false
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url.includes('/api/send-stream')) {
+          const stream = new ReadableStream({
+            start(controller) {
+              controller.enqueue(
+                encoder.encode(
+                  `event: started\ndata: ${JSON.stringify({ runId: 'run-open' })}\n\n`,
+                ),
+              )
+              controller.enqueue(
+                encoder.encode(
+                  `event: chunk\ndata: ${JSON.stringify({ text: 'fast reply', fullReplace: true, runId: 'run-open' })}\n\n`,
+                ),
+              )
+              controller.enqueue(
+                encoder.encode(
+                  `event: done\ndata: ${JSON.stringify({
+                    state: 'complete',
+                    runId: 'run-open',
+                    message: {
+                      role: 'assistant',
+                      content: [{ type: 'text', text: 'fast reply' }],
+                    },
+                  })}\n\n`,
+                ),
+              )
+              // Intentionally DO NOT call controller.close() — simulates
+              // lingering server finally / keep-alive proxy stream.
+            },
+            cancel() {
+              streamCancelled = true
+            },
+          })
+          return new Response(stream, {
+            status: 200,
+            headers: {
+              'Content-Type': 'text/event-stream',
+              'X-Hermes-Session-Key': 'gw-open-1',
+            },
+          })
+        }
+        return new Response('not found', { status: 404 })
+      }),
+    )
+
+    const store = mappingStore()
+    let coordinator!: ReturnType<typeof createAgentActivityWorkspaceEventCoordinator>
+    const completedIds: string[] = []
+    const workspaceId = 'ws-open'
+    const commandPort = createHermesCommandPort({
+      workspaceId,
+      profileName: 'architect',
+      getMapping: store.get,
+      putMapping: store.put,
+      onActivityEvent: (event) => coordinator.ingestEvent(event),
+      onSendCompleted: (submitId) => completedIds.push(submitId),
+    })
+    const engine = createHermesAgentEngine({ workspaceId, commandPort })
+    const projectSnapshot = createAgentActivitySnapshotProjector(workspaceId)
+    coordinator = createAgentActivityWorkspaceEventCoordinator({
+      engine,
+      notificationScheduler: {
+        schedule(delayMs, task) {
+          const timer = setTimeout(task, delayMs)
+          return { cancel: () => clearTimeout(timer) }
+        },
+      },
+      readCanonicalSnapshot: () => projectSnapshot(engine.getSnapshot()),
+      workspaceId,
+    })
+
+    hydrateHermesAgentEngine(
+      engine,
+      createHermesSessionSkeleton({
+        workspaceId,
+        agentSessionId: 'gw-open-1',
+        providerSessionId: 'gw-open-1',
+      }),
+    )
+
+    const result = await commandPort.effects.sendInput(
+      {
+        workspaceId,
+        agentSessionId: 'gw-open-1',
+        clientSubmitId: 'sub-open-1',
+        content: [{ type: 'text', text: 'ping' }],
+      },
+      { commandId: 'cmd-open-1', origin: 'test' },
+    )
+
+    expect(streamCancelled).toBe(true)
+    expect(completedIds).toEqual(['sub-open-1'])
+    expect(result.kind).toBe('turn')
+    if (result.kind === 'turn') {
+      expect(result.turn?.phase).toBe('settled')
+      expect(result.turn?.outcome).toBe('completed')
+    }
+
+    const chat = selectHermesChatState(engine.getSnapshot(), 'gw-open-1', {
+      sessionMessages: coordinator.project(projectSnapshot(engine.getSnapshot()))
+        .sessionMessagesById['gw-open-1'],
+    })
+    expect(chat.turnBusy).toBe(false)
+    expect(selectEngineActiveTurn(engine.getSnapshot(), 'gw-open-1')).toBeNull()
+    expect(store.map.get('gw-open-1')?.profileName).toBe('architect')
+
+    coordinator.dispose()
+    engine.dispose()
+  })
+
+  it('settles immediately on SSE error even when server keeps HTTP stream open', async () => {
+    const encoder = new TextEncoder()
+    let streamCancelled = false
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input)
+        if (url.includes('/api/send-stream')) {
+          const stream = new ReadableStream({
+            start(controller) {
+              controller.enqueue(
+                encoder.encode(
+                  `event: started\ndata: ${JSON.stringify({ runId: 'run-err' })}\n\n`,
+                ),
+              )
+              controller.enqueue(
+                encoder.encode(
+                  `event: error\ndata: ${JSON.stringify({ message: 'upstream failed', runId: 'run-err' })}\n\n`,
+                ),
+              )
+              // Intentionally keep stream open.
+            },
+            cancel() {
+              streamCancelled = true
+            },
+          })
+          return new Response(stream, {
+            status: 200,
+            headers: {
+              'Content-Type': 'text/event-stream',
+              'X-Hermes-Session-Key': 'gw-err-1',
+            },
+          })
+        }
+        return new Response('not found', { status: 404 })
+      }),
+    )
+
+    const store = mappingStore()
+    let coordinator!: ReturnType<typeof createAgentActivityWorkspaceEventCoordinator>
+    const completedIds: string[] = []
+    const workspaceId = 'ws-err'
+    const commandPort = createHermesCommandPort({
+      workspaceId,
+      getMapping: store.get,
+      putMapping: store.put,
+      onActivityEvent: (event) => coordinator.ingestEvent(event),
+      onSendCompleted: (submitId) => completedIds.push(submitId),
+    })
+    const engine = createHermesAgentEngine({ workspaceId, commandPort })
+    const projectSnapshot = createAgentActivitySnapshotProjector(workspaceId)
+    coordinator = createAgentActivityWorkspaceEventCoordinator({
+      engine,
+      notificationScheduler: {
+        schedule(delayMs, task) {
+          const timer = setTimeout(task, delayMs)
+          return { cancel: () => clearTimeout(timer) }
+        },
+      },
+      readCanonicalSnapshot: () => projectSnapshot(engine.getSnapshot()),
+      workspaceId,
+    })
+
+    hydrateHermesAgentEngine(
+      engine,
+      createHermesSessionSkeleton({
+        workspaceId,
+        agentSessionId: 'gw-err-1',
+        providerSessionId: 'gw-err-1',
+      }),
+    )
+
+    const result = await commandPort.effects.sendInput(
+      {
+        workspaceId,
+        agentSessionId: 'gw-err-1',
+        clientSubmitId: 'sub-err-1',
+        content: [{ type: 'text', text: 'boom' }],
+      },
+      { commandId: 'cmd-err-1', origin: 'test' },
+    )
+
+    expect(streamCancelled).toBe(true)
+    expect(completedIds).toEqual(['sub-err-1'])
+    expect(result.kind).toBe('turn')
+    if (result.kind === 'turn') {
+      expect(result.turn?.phase).toBe('settled')
+      expect(result.turn?.outcome).toBe('failed')
+    }
+
+    const chat = selectHermesChatState(engine.getSnapshot(), 'gw-err-1', {
+      sessionMessages: coordinator.project(projectSnapshot(engine.getSnapshot()))
+        .sessionMessagesById['gw-err-1'],
+    })
+    expect(chat.turnBusy).toBe(false)
+
+    coordinator.dispose()
+    engine.dispose()
+  })
 })

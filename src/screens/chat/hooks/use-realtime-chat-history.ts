@@ -74,6 +74,8 @@ type UseRealtimeChatHistoryOptions = {
   friendlyId: string
   historyMessages: Array<ChatMessage>
   enabled?: boolean
+  /** Disable legacy RQ /api/history backfill (Hermes 1:1 uses Engine Reconcile). */
+  disableHistoryBackfill?: boolean
   onUserMessage?: (message: ChatMessage, source?: string) => void
   onApprovalRequest?: (approval: Record<string, unknown>) => void
   onCompactionStart?: () => void
@@ -97,6 +99,7 @@ export function useRealtimeChatHistory({
   historyMessages,
   enabled = true,
   portableMode = false,
+  disableHistoryBackfill = false,
   onUserMessage,
   onApprovalRequest,
   onCompactionStart,
@@ -118,6 +121,7 @@ export function useRealtimeChatHistory({
   }, [])
 
   const backfillHistory = useCallback(async () => {
+    if (disableHistoryBackfill) return
     if (!effectiveSessionKey || effectiveSessionKey === 'new') return
     if (isBackfillingRef.current) return
 
@@ -141,7 +145,7 @@ export function useRealtimeChatHistory({
     } finally {
       isBackfillingRef.current = false
     }
-  }, [effectiveFriendlyId, effectiveSessionKey, queryClient])
+  }, [disableHistoryBackfill, effectiveFriendlyId, effectiveSessionKey, queryClient])
 
   useEffect(() => {
     if (!enabled) return
@@ -365,6 +369,7 @@ export function useRealtimeChatHistory({
             // Empty settle (no visible live assistant) — quiet fetch for recovery.
             store.clearRealtimeBuffer(effectiveSessionKey)
             clearCompletedStreaming()
+            if (disableHistoryBackfill) return
             void fetchHistory({
               sessionKey: effectiveSessionKey,
               friendlyId: effectiveFriendlyId,

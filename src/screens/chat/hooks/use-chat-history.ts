@@ -40,6 +40,11 @@ type UseChatHistoryInput = {
   historyRefetchInterval?: number
   /** When true, skip all server history fetching (portable mode). */
   portableMode?: boolean
+  /**
+   * When true, disable React Query `/api/history` fetches & polling (Hermes 1:1
+   * single-path Engine Reconcile) while keeping synchronous session key derivation.
+   */
+  disableServerFetch?: boolean
   /** Target profile so history can be read from that profile's state.db. */
   profileName?: string
   /** Only fetch after the route session is known to belong to the active profile. */
@@ -279,6 +284,7 @@ export function useChatHistory({
   queryClient,
   historyRefetchInterval,
   portableMode = false,
+  disableServerFetch = false,
   profileName,
   sessionVerified = false,
 }: UseChatHistoryInput) {
@@ -314,6 +320,7 @@ export function useChatHistory({
   ])
   const shouldFetchHistory =
     !portableMode &&
+    !disableServerFetch &&
     !isNewChat &&
     Boolean(sessionKeyForHistory) &&
     !isRedirecting &&
@@ -343,6 +350,14 @@ export function useChatHistory({
     queryFn: async function fetchHistoryForSession() {
       if (portableMode) {
         return readPortableHistory()
+      }
+      if (disableServerFetch) {
+        return (
+          queryClient.getQueryData<HistoryResponse>(historyKey) ?? {
+            sessionKey: effectiveSessionKeyForHistory,
+            messages: [],
+          }
+        )
       }
 
       const cached = queryClient.getQueryData(historyKey)
@@ -417,9 +432,9 @@ export function useChatHistory({
       }
       return queryClient.getQueryData(historyKey)
     },
-    refetchOnMount: true,
-    refetchOnWindowFocus: true,
-    refetchInterval: historyRefetchInterval,
+    refetchOnMount: disableServerFetch ? false : true,
+    refetchOnWindowFocus: disableServerFetch ? false : true,
+    refetchInterval: disableServerFetch ? false : historyRefetchInterval,
     staleTime: 10_000,
     gcTime: 1000 * 60 * 10,
     // Keep message object identity across poll / post-turn refetch so the
@@ -457,7 +472,7 @@ export function useChatHistory({
   // First paint is the last 40 messages. Fill the rest without blocking the
   // skeleton; later refetches keep the full window once it has been requested.
   useEffect(() => {
-    if (portableMode || !historyQuery.isSuccess) return
+    if (portableMode || disableServerFetch || !historyQuery.isSuccess) return
     if (
       !sessionKeyForHistory ||
       sessionKeyForHistory === 'new' ||
@@ -494,6 +509,7 @@ export function useChatHistory({
       })
   }, [
     activeFriendlyId,
+    disableServerFetch,
     historyKey,
     historyKeyId,
     historyQuery.isSuccess,

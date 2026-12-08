@@ -1,6 +1,7 @@
 /**
  * Durable Agorax ↔ Hermes gateway run mapping (collab.db).
- * Used by Hermes 1:1 Engine commandPort for cancel/resume after refresh.
+ * Used by Hermes 1:1 Engine commandPort for cancel/resume after refresh and
+ * O(1) profile workspace resolution.
  */
 
 import type { AgoraxRunMapping } from './agent-runtime/hermes-native-bridge'
@@ -12,6 +13,7 @@ type MappingRow = {
   turn_id: string | null
   gateway_session_id: string | null
   hermes_run_id: string | null
+  profile_name: string | null
   bridge_kind: string
   updated_at: number
 }
@@ -31,6 +33,7 @@ function rowToMapping(row: MappingRow): AgoraxRunMapping {
     gatewaySessionId: row.gateway_session_id,
     assignmentId: null,
     hermesRunId: row.hermes_run_id,
+    profileName: row.profile_name?.trim() || null,
     bridgeKind: 'hermes-native',
     updatedAtUnixMs: row.updated_at,
   }
@@ -47,6 +50,7 @@ export function upsertAgoraxRunMapping(
     turnId: mapping.turnId?.trim() || null,
     gatewaySessionId: mapping.gatewaySessionId?.trim() || null,
     hermesRunId: mapping.hermesRunId?.trim() || null,
+    profileName: mapping.profileName?.trim() || null,
     bridgeKind: 'hermes-native',
     updatedAtUnixMs: mapping.updatedAtUnixMs || Date.now(),
   }
@@ -57,12 +61,13 @@ export function upsertAgoraxRunMapping(
   try {
     d.prepare(
       `INSERT INTO agorax_run_mapping
-         (agent_session_id, turn_id, gateway_session_id, hermes_run_id, bridge_kind, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?)
+         (agent_session_id, turn_id, gateway_session_id, hermes_run_id, profile_name, bridge_kind, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(agent_session_id) DO UPDATE SET
          turn_id = excluded.turn_id,
          gateway_session_id = excluded.gateway_session_id,
          hermes_run_id = excluded.hermes_run_id,
+         profile_name = COALESCE(excluded.profile_name, agorax_run_mapping.profile_name),
          bridge_kind = excluded.bridge_kind,
          updated_at = excluded.updated_at`,
     ).run(
@@ -70,13 +75,20 @@ export function upsertAgoraxRunMapping(
       next.turnId,
       next.gatewaySessionId,
       next.hermesRunId,
+      next.profileName ?? null,
       next.bridgeKind,
       next.updatedAtUnixMs,
     )
+    const saved = d
+      .prepare(
+        `SELECT agent_session_id, turn_id, gateway_session_id, hermes_run_id, profile_name, bridge_kind, updated_at
+         FROM agorax_run_mapping WHERE agent_session_id = ?`,
+      )
+      .get(next.agentSessionId) as MappingRow | undefined
+    return saved ? rowToMapping(saved) : next
   } finally {
     d.close()
   }
-  return next
 }
 
 export function getAgoraxRunMappingByAgentSessionId(
@@ -90,7 +102,7 @@ export function getAgoraxRunMappingByAgentSessionId(
   try {
     const rows = d
       .prepare(
-        `SELECT agent_session_id, turn_id, gateway_session_id, hermes_run_id, bridge_kind, updated_at
+        `SELECT agent_session_id, turn_id, gateway_session_id, hermes_run_id, profile_name, bridge_kind, updated_at
          FROM agorax_run_mapping WHERE agent_session_id = ?`,
       )
       .all(id) as MappingRow[]
@@ -112,7 +124,7 @@ export function getAgoraxRunMappingByGatewaySessionId(
   try {
     const rows = d
       .prepare(
-        `SELECT agent_session_id, turn_id, gateway_session_id, hermes_run_id, bridge_kind, updated_at
+        `SELECT agent_session_id, turn_id, gateway_session_id, hermes_run_id, profile_name, bridge_kind, updated_at
          FROM agorax_run_mapping
          WHERE gateway_session_id = ?
          ORDER BY updated_at DESC
@@ -131,7 +143,7 @@ export function patchAgoraxRunMapping(
   patch: Partial<
     Pick<
       AgoraxRunMapping,
-      'turnId' | 'gatewaySessionId' | 'hermesRunId'
+      'turnId' | 'gatewaySessionId' | 'hermesRunId' | 'profileName'
     >
   >,
   input?: { dbPath?: string },
@@ -149,11 +161,8 @@ export function patchAgoraxRunMapping(
 }
 
 /**
- * Resolve the daemon agent.db session id for a route/Engine session key.
- *
- * New Hermes chats often keep Engine `agentSessionId` ≠ gateway session id
- * until promote; persist writes under `gatewaySessionId`. History / reconcile
- * must read that id (or try both) or refresh shows a mapped empty page.
+ * Resolve the daemon agent.db session id (and owning profile, when recorded)
+ * for a route/Engine session key.
  */
 export function resolveHermesDaemonSessionLookup(
   sessionId: string,
@@ -164,10 +173,17 @@ export function resolveHermesDaemonSessionLookup(
   primarySessionId: string
   /** Distinct ids to try (gateway first, then Engine / route id). */
   candidateSessionIds: string[]
+  /** Recorded profile name for O(1) workspace resolution (null on legacy rows). */
+  mappedProfile: string | null
 } {
   const id = sessionId.trim()
   if (!id) {
-    return { mapping: null, primarySessionId: '', candidateSessionIds: [] }
+    return {
+      mapping: null,
+      primarySessionId: '',
+      candidateSessionIds: [],
+      mappedProfile: null,
+    }
   }
   const mapping =
     getAgoraxRunMappingByAgentSessionId(id, input) ??
@@ -182,5 +198,6 @@ export function resolveHermesDaemonSessionLookup(
     mapping,
     primarySessionId: candidates[0] || id,
     candidateSessionIds: candidates,
+    mappedProfile: mapping?.profileName?.trim() || null,
   }
 }

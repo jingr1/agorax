@@ -689,6 +689,63 @@ export function getMessagesForProfile(
   }
 }
 
+export type ProfileSessionMessageWatermark = {
+  totalCount: number
+  userCount: number
+  maxRowId: number
+  lastTimestampMs: number
+}
+
+/**
+ * Lightweight aggregate watermark for a session in profile state.db.
+ * Avoids scanning/parsing large content/tool_calls blobs on hot history reads.
+ */
+export function getSessionMessageWatermarkForProfile(
+  name: string,
+  sessionId: string,
+): ProfileSessionMessageWatermark | null {
+  const sid = sessionId.trim()
+  if (!sid || sid === 'new' || sid === 'main') return null
+  const db = openProfileStateDb(profileStateDbPath(name))
+  if (!db) return null
+  try {
+    const row = db
+      .prepare(
+        `SELECT COUNT(*) AS total_count,
+                COALESCE(SUM(CASE WHEN role = 'user' THEN 1 ELSE 0 END), 0) AS user_count,
+                COALESCE(MAX(id), 0) AS max_row_id,
+                COALESCE(MAX(timestamp), 0) AS max_ts
+         FROM messages
+         WHERE session_id = ?`,
+      )
+      .get(sid) as
+      | {
+          total_count?: number
+          user_count?: number
+          max_row_id?: number
+          max_ts?: number
+        }
+      | undefined
+    if (!row) return null
+    const maxTs = Number(row.max_ts) || 0
+    return {
+      totalCount: Number(row.total_count) || 0,
+      userCount: Number(row.user_count) || 0,
+      maxRowId: Number(row.max_row_id) || 0,
+      lastTimestampMs:
+        maxTs > 10_000_000_000 ? Math.trunc(maxTs) : Math.trunc(maxTs * 1000),
+    }
+  } catch {
+    return null
+  } finally {
+    try {
+      db.close()
+    } catch {
+      // ignore
+    }
+  }
+}
+
 /**
  * Workspace "current profile" for UI + control-plane APIs.
  * Reads `~/.hermes/workspace/selected_profile` only — never Hermes sticky.

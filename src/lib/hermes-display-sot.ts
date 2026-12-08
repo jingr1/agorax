@@ -109,11 +109,26 @@ export function isDaemonCanonicalHistory(
 
 /**
  * Settle must not fetch /api/history to length-win stamp live hosts.
- * SSE `done.message` + daemon hermes-bridge persist are the only writers.
+ * SSE `done.message` stamps the live host; daemon persist is side-path only.
  */
 export function shouldFetchHistoryForSettle(_input?: {
   doneCarriedFinalText?: boolean
   liveText?: string
 }): boolean {
   return false
+}
+
+/**
+ * Authoritative daemon replace after settle needs a positive historyRevision
+ * fence. Persist no longer blocks SSE done, so revision is often absent —
+ * replacing then can load a stale/empty daemon page over done.message.
+ */
+export function shouldAuthoritativeReconcileAfterHermesSettle(
+  historyRevision: number | null | undefined,
+): boolean {
+  return (
+    typeof historyRevision === 'number' &&
+    Number.isSafeInteger(historyRevision) &&
+    historyRevision > 0
+  )
 }

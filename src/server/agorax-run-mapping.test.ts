@@ -98,4 +98,46 @@ describe('agorax_run_mapping', () => {
     expect(byGateway.primarySessionId).toBe('gateway-uuid')
     expect(byGateway.candidateSessionIds[0]).toBe('gateway-uuid')
   })
+
+  it('persists profileName and preserves it on null upsert (COALESCE)', () => {
+    upsertAgoraxRunMapping(
+      {
+        agentSessionId: 'sess-prof',
+        turnId: 'turn-1',
+        gatewaySessionId: 'gw-prof',
+        assignmentId: null,
+        hermesRunId: null,
+        profileName: 'architect',
+        bridgeKind: 'hermes-native',
+        updatedAtUnixMs: 1000,
+      },
+      { dbPath },
+    )
+    expect(
+      resolveHermesDaemonSessionLookup('sess-prof', { dbPath }).mappedProfile,
+    ).toBe('architect')
+
+    // Subsequent upsert without profileName must keep existing profileName.
+    upsertAgoraxRunMapping(
+      {
+        agentSessionId: 'sess-prof',
+        turnId: 'turn-2',
+        gatewaySessionId: 'gw-prof',
+        assignmentId: null,
+        hermesRunId: 'run-2',
+        bridgeKind: 'hermes-native',
+        updatedAtUnixMs: 2000,
+      },
+      { dbPath },
+    )
+    expect(
+      resolveHermesDaemonSessionLookup('gw-prof', { dbPath }).mappedProfile,
+    ).toBe('architect')
+
+    // Patch can update/self-heal profileName.
+    patchAgoraxRunMapping('sess-prof', { profileName: 'developer' }, { dbPath })
+    expect(
+      resolveHermesDaemonSessionLookup('sess-prof', { dbPath }).mappedProfile,
+    ).toBe('developer')
+  })
 })

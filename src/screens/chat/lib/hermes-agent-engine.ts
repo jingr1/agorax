@@ -193,7 +193,10 @@ function makeTurn(input: {
 async function parseSseStream(
   body: ReadableStream<Uint8Array>,
   signal: AbortSignal | undefined,
-  onFrame: (event: string, data: Record<string, unknown>) => void | Promise<void>,
+  onFrame: (
+    event: string,
+    data: Record<string, unknown>,
+  ) => void | 'stop' | Promise<void | 'stop'>,
 ): Promise<void> {
   const reader = body.getReader()
   const decoder = new TextDecoder()
@@ -230,7 +233,15 @@ async function parseSseStream(
         if (!currentEvent || !currentData) continue
         try {
           const parsed = JSON.parse(currentData) as Record<string, unknown>
-          await onFrame(currentEvent, parsed)
+          const control = await onFrame(currentEvent, parsed)
+          if (control === 'stop') {
+            try {
+              await reader.cancel()
+            } catch {
+              // ignore
+            }
+            return
+          }
         } catch {
           // ignore malformed SSE
         }
@@ -283,6 +294,8 @@ export function createHermesCommandPort(
         partial.gatewaySessionId ?? existing?.gatewaySessionId ?? null,
       assignmentId: null,
       hermesRunId: partial.hermesRunId ?? existing?.hermesRunId ?? null,
+      profileName:
+        partial.profileName ?? existing?.profileName ?? profileName ?? null,
       bridgeKind: 'hermes-native',
       updatedAtUnixMs: Date.now(),
     }
@@ -513,6 +526,11 @@ export function createHermesCommandPort(
               }
             }
             options.onSseFrame?.({ agentSessionId, event, data })
+            // Terminal frame contract: settle immediately upon receiving
+            // `done` or `error` instead of blocking on HTTP/TCP EOF.
+            if (event === 'done' || event === 'error') {
+              return 'stop' as const
+            }
           }
 
           const pending =
@@ -613,9 +631,10 @@ export function createHermesCommandPort(
               settledOutcome === 'canceled' ||
               settledOutcome === 'interrupted')
 
-          // Tutti-aligned settle: SSE done.message stamps the live host; daemon
-          // persist revision (done.historyRevision) fences authoritative
-          // replace via session reconcile executor — never RQ length-win.
+          // Tutti-aligned settle: SSE done.message stamps the live host and
+          // clears busy. Daemon persist is off the critical path — revision
+          // fences authoritative replace only when done carried one; never
+          // block settle on bridge, never RQ length-win.
           if (!terminalFailed) {
             if (streamPhase === 'none') {
               const { state: nextAdapter, events } = hermesSseToActivityEvents(

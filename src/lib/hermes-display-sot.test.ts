@@ -3,6 +3,7 @@ import {
   historyCoversLiveDisplayIds,
   isDaemonCanonicalHistory,
   liveDisplayStrongIds,
+  shouldAuthoritativeReconcileAfterHermesSettle,
   shouldFetchHistoryForSettle,
 } from './hermes-display-sot'
 
@@ -93,5 +94,13 @@ describe('hermes display SoT', () => {
 
   it('disables settle history fetch unconditionally', () => {
     expect(shouldFetchHistoryForSettle()).toBe(false)
+  })
+
+  it('authoritative reconcile only with a positive historyRevision fence', () => {
+    expect(shouldAuthoritativeReconcileAfterHermesSettle(undefined)).toBe(false)
+    expect(shouldAuthoritativeReconcileAfterHermesSettle(0)).toBe(false)
+    expect(shouldAuthoritativeReconcileAfterHermesSettle(-1)).toBe(false)
+    expect(shouldAuthoritativeReconcileAfterHermesSettle(1.5)).toBe(false)
+    expect(shouldAuthoritativeReconcileAfterHermesSettle(3)).toBe(true)
   })
 })

@@ -134,26 +134,29 @@ const sendMessage = useCallback(
       setSending(true)
       setError(null)
       clearCompletedStreaming()
-      setWaitingForResponse(true)
+      // Hermes 1:1 busy is owned by Engine turnBusy + SSE done/error settlement.
+      // Only Portable mode uses waitingForResponse + 120s failsafe timer.
+      if (isPortableMode) {
+        setWaitingForResponse(true)
+      }
       activeSendRef.current = {
         sessionKey,
         friendlyId,
         clientId: optimisticClientId,
       }
 
-      // Failsafe: clear waitingForResponse after 120s. Do not abort a live
-      // stream here — long tool turns exceed 120s; aborting showed
-      // "This operation was aborted" and stacked follow-ups on a live daemon turn.
-      // Open-turn nonce is cleared by onSendCompleted / finishStream / Stop.
       if (failsafeTimerRef.current) {
         window.clearTimeout(failsafeTimerRef.current)
+        failsafeTimerRef.current = null
       }
-      failsafeTimerRef.current = window.setTimeout(() => {
-        if (!localIsStreamingRef.current) {
-          clearRememberedOpenTurn(sessionKey)
-        }
-        streamFinish()
-      }, 120_000)
+      if (isPortableMode) {
+        failsafeTimerRef.current = window.setTimeout(() => {
+          if (!localIsStreamingRef.current) {
+            clearRememberedOpenTurn(sessionKey)
+          }
+          streamFinish()
+        }, 120_000)
+      }
 
       // Send a compatibility shape for attachment parsing.
       // Different server/channel versions read different keys.

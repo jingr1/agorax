@@ -20,6 +20,7 @@ export type AgoraxRunMapping = {
   gatewaySessionId: string | null
   assignmentId: string | null
   hermesRunId: string | null
+  profileName?: string | null
   bridgeKind: HermesNativeBridgeKind
   updatedAtUnixMs: number
 }

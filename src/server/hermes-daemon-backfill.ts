@@ -1,6 +1,15 @@
 /**
  * Lazy state.db → daemon agent.db import for mapped Hermes 1:1 sessions.
  * Gateway stays execution-only; display SoT remains daemon after import.
+ *
+ * Performance architecture:
+ * - Hot reads first check a lightweight SQLite aggregate watermark
+ *   (COUNT / userCount / MAX(id)) without reading content/tool_calls blobs.
+ * - An in-memory LRU cache (`syncedWatermarkByKey`) skips full table reads,
+ *   regex stripping, and HTTP POSTs when state.db has not advanced since the
+ *   last confirmed sync.
+ * - Missing turns are imported in a single HTTP POST (`batchImport: true`),
+ *   eliminating the O(N turns) serial HTTP round-trip bottleneck.
  */
 
 import type { AgentActivityDurableMessage } from '@agorax/agent-activity-core'
@@ -9,12 +18,27 @@ import type { ChatMessage } from '@/screens/chat/types'
 import { toChatMessage } from './hermes-api'
 import {
   hermesDaemonWorkspaceId,
+  listHermesDaemonProfileCandidates,
   persistHermesActivityToDaemon,
   type HermesBridgeActivityMessage,
 } from './hermes-daemon-bridge'
-import { getMessagesForProfile } from './profiles-browser'
+import {
+  getMessagesForProfile,
+  getSessionMessageWatermarkForProfile,
+  type ProfileSessionMessageWatermark,
+} from './profiles-browser'
+
+type SyncedWatermarkEntry = {
+  maxRowId: number
+  userCount: number
+  totalCount: number
+  daemonVersion: number
+}
+
+const MAX_SYNCED_WATERMARK_ENTRIES = 512
 
 const inflight = new Map<string, Promise<HermesDaemonBackfillResult>>()
+const syncedWatermarkByKey = new Map<string, SyncedWatermarkEntry>()
 
 export type HermesDaemonBackfillResult = {
   attempted: boolean
@@ -30,6 +54,37 @@ export type HermesDaemonBackfillResult = {
 
 function flightKey(profileName: string, gatewaySessionId: string): string {
   return `${profileName.trim() || 'default'}::${gatewaySessionId.trim()}`
+}
+
+function getCachedWatermark(key: string): SyncedWatermarkEntry | null {
+  const entry = syncedWatermarkByKey.get(key)
+  if (!entry) return null
+  // Refresh LRU recency.
+  syncedWatermarkByKey.delete(key)
+  syncedWatermarkByKey.set(key, entry)
+  return entry
+}
+
+function setCachedWatermark(key: string, entry: SyncedWatermarkEntry): void {
+  if (syncedWatermarkByKey.has(key)) {
+    syncedWatermarkByKey.delete(key)
+  } else if (syncedWatermarkByKey.size >= MAX_SYNCED_WATERMARK_ENTRIES) {
+    const oldestKey = syncedWatermarkByKey.keys().next().value
+    if (typeof oldestKey === 'string') syncedWatermarkByKey.delete(oldestKey)
+  }
+  syncedWatermarkByKey.set(key, entry)
+}
+
+function latestDaemonVersion(
+  messages: readonly AgentActivityDurableMessage[],
+): number {
+  let max = 0
+  for (const row of messages) {
+    if (typeof row.version === 'number' && row.version > max) {
+      max = row.version
+    }
+  }
+  return max
 }
 
 export function collectHermesUserMessageIds(
@@ -144,19 +199,6 @@ function toBridgeMessages(
   })
 }
 
-function groupByTurnId(
-  messages: readonly HermesBridgeActivityMessage[],
-): Map<string, HermesBridgeActivityMessage[]> {
-  const groups = new Map<string, HermesBridgeActivityMessage[]>()
-  for (const message of messages) {
-    const key = message.turnId.trim() || `turn-${message.messageId}`
-    const list = groups.get(key)
-    if (list) list.push(message)
-    else groups.set(key, [message])
-  }
-  return groups
-}
-
 export function loadHermesStateActivityForBackfill(input: {
   gatewaySessionId: string
   profileName: string
@@ -178,6 +220,28 @@ export function loadHermesStateActivityForBackfill(input: {
   })
 }
 
+/**
+ * Lightweight scan across known Hermes profiles for an unmapped (CLI/Swarm)
+ * external session in state.db without reading message content blobs.
+ */
+export function findExternalHermesStateProfile(
+  preferredProfile: string | null | undefined,
+  sessionId: string,
+): {
+  profileName: string
+  watermark: ProfileSessionMessageWatermark
+} | null {
+  const sid = sessionId.trim()
+  if (!sid || sid === 'new' || sid === 'main') return null
+  for (const profileName of listHermesDaemonProfileCandidates(preferredProfile)) {
+    const watermark = getSessionMessageWatermarkForProfile(profileName, sid)
+    if (watermark && watermark.totalCount > 0) {
+      return { profileName, watermark }
+    }
+  }
+  return null
+}
+
 async function writeMissingActivity(input: {
   gatewaySessionId: string
   profileName: string
@@ -193,36 +257,37 @@ async function writeMissingActivity(input: {
     }
   }
 
-  let wrote = 0
-  let latestVersion = 0
-  for (const [turnId, messages] of groupByTurnId(bridgeMessages)) {
-    const result = await persistHermesActivityToDaemon({
-      agentSessionId: input.gatewaySessionId,
-      profileName: input.profileName,
-      turnId,
-      settled: true,
-      outcome: 'completed',
-      messages,
-    })
-    if (result.ok) {
-      wrote += messages.length
-      if (result.latestVersion > latestVersion) {
-        latestVersion = result.latestVersion
-      }
+  // Single HTTP POST batch import — Go daemon writes all settled turns and
+  // messages in one transaction, eliminating O(N turns) serial round-trips.
+  const result = await persistHermesActivityToDaemon({
+    agentSessionId: input.gatewaySessionId,
+    profileName: input.profileName,
+    batchImport: true,
+    settled: true,
+    outcome: 'completed',
+    messages: bridgeMessages,
+  })
+
+  if (result.ok) {
+    return {
+      attempted: true,
+      wrote: bridgeMessages.length,
+      latestVersion: result.latestVersion,
+      reason: 'wrote',
     }
   }
-
   return {
     attempted: true,
-    wrote,
-    latestVersion,
-    reason: wrote > 0 ? 'wrote' : 'failed',
+    wrote: 0,
+    latestVersion: 0,
+    reason: 'failed',
   }
 }
 
 /**
  * Import missing state.db turns into daemon for a mapped Hermes session.
- * Idempotent: skips messageIds already present in daemonMessages.
+ * Idempotent: uses lightweight SQLite watermark fast-path to avoid full content
+ * scans and HTTP POSTs when daemon is already up to date.
  */
 export async function ensureHermesDaemonBackfill(input: {
   gatewaySessionId: string
@@ -255,6 +320,44 @@ export async function ensureHermesDaemonBackfill(input: {
 
   const run = (async (): Promise<HermesDaemonBackfillResult> => {
     try {
+      // Fast path: lightweight aggregate SQL (COUNT / userCount / MAX(id))
+      // without loading content or tool_calls blobs.
+      const watermark = getSessionMessageWatermarkForProfile(
+        profileName,
+        gatewaySessionId,
+      )
+      if (watermark !== null && watermark.totalCount === 0) {
+        return {
+          attempted: false,
+          wrote: 0,
+          latestVersion: 0,
+          reason: 'no_state_rows',
+        }
+      }
+
+      const daemonUserCount = collectHermesUserMessageIds(
+        input.daemonMessages,
+      ).size
+      const cached = getCachedWatermark(key)
+      if (
+        watermark &&
+        cached &&
+        cached.maxRowId === watermark.maxRowId &&
+        cached.totalCount === watermark.totalCount &&
+        input.daemonMessages.length > 0 &&
+        daemonUserCount >= watermark.userCount
+      ) {
+        return {
+          attempted: false,
+          wrote: 0,
+          latestVersion: Math.max(
+            cached.daemonVersion,
+            latestDaemonVersion(input.daemonMessages),
+          ),
+          reason: 'already_complete',
+        }
+      }
+
       const stateActivity = loadHermesStateActivityForBackfill({
         gatewaySessionId,
         profileName,
@@ -274,10 +377,19 @@ export async function ensureHermesDaemonBackfill(input: {
           stateActivity,
         })
       ) {
+        const version = latestDaemonVersion(input.daemonMessages)
+        if (watermark) {
+          setCachedWatermark(key, {
+            maxRowId: watermark.maxRowId,
+            userCount: watermark.userCount,
+            totalCount: watermark.totalCount,
+            daemonVersion: version,
+          })
+        }
         return {
           attempted: false,
           wrote: 0,
-          latestVersion: 0,
+          latestVersion: version,
           reason: 'already_complete',
         }
       }
@@ -286,18 +398,36 @@ export async function ensureHermesDaemonBackfill(input: {
         stateActivity,
       })
       if (missing.length === 0) {
+        const version = latestDaemonVersion(input.daemonMessages)
+        if (watermark) {
+          setCachedWatermark(key, {
+            maxRowId: watermark.maxRowId,
+            userCount: watermark.userCount,
+            totalCount: watermark.totalCount,
+            daemonVersion: version,
+          })
+        }
         return {
           attempted: false,
           wrote: 0,
-          latestVersion: 0,
+          latestVersion: version,
           reason: 'already_complete',
         }
       }
-      return await writeMissingActivity({
+      const result = await writeMissingActivity({
         gatewaySessionId,
         profileName,
         missing,
       })
+      if (result.reason === 'wrote' && watermark) {
+        setCachedWatermark(key, {
+          maxRowId: watermark.maxRowId,
+          userCount: watermark.userCount,
+          totalCount: watermark.totalCount,
+          daemonVersion: result.latestVersion,
+        })
+      }
+      return result
     } catch (error) {
       console.warn('[hermes-daemon-backfill] import failed', error)
       return {
@@ -315,7 +445,8 @@ export async function ensureHermesDaemonBackfill(input: {
   return run
 }
 
-/** Test-only: clear single-flight registry. */
+/** Test-only: clear single-flight and watermark cache registries. */
 export function resetHermesDaemonBackfillFlightsForTests(): void {
   inflight.clear()
+  syncedWatermarkByKey.clear()
 }

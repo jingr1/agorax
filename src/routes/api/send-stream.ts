@@ -267,6 +267,17 @@ export const Route = createFileRoute('/api/send-stream')({
           }
         }
 
+        let archiveHermesTurnOnce:
+          | ((
+              status: 'completed' | 'failed' | 'canceled',
+              overrides?: {
+                sessionKey?: string
+                runId?: string | null
+                assistantText?: string | null
+              },
+            ) => void)
+          | null = null
+
         function handleClientDisconnect() {
           if (activeRunId && !userStopped) {
             markRunDetached(activeRunId)
@@ -290,6 +301,9 @@ export const Route = createFileRoute('/api/send-stream')({
             activeRunId = null
           }
           closeStream()
+          if (!keepUpstreamAlive && !detachedHandoff) {
+            archiveHermesTurnOnce?.('canceled')
+          }
         }
 
         // When the client hits Stop / navigates away / closes the tab, the
@@ -1094,21 +1108,47 @@ export const Route = createFileRoute('/api/send-stream')({
                   typeof body.profileName === 'string'
                     ? body.profileName.trim()
                     : ''
-                // Display-canonical SoT → daemon agent.db (Managed-homologous).
-                // Gateway state.db stays execution-only for Agorax-initiated turns.
-                // Persist user only here — never seed assistant:<workspaceRunId>
-                // empty streaming shells (those orphaned rows later fold/replace
-                // the prior turn's reply when the next thinking sorts above).
-                if (clientSubmitId) {
+                const canonicalUserText =
+                  typeof body.message === 'string' ? body.message : message
+                // Display archive → daemon agent.db (settled-only, single shot).
+                // Never write a phase='running' turn at submit time: concurrent
+                // user/done POSTs raced, and aborted/errored turns left stale
+                // live turns that poisoned future submits with 400.
+                let hermesTurnArchived = false
+                archiveHermesTurnOnce = (status, overrides) => {
+                  if (hermesTurnArchived || !clientSubmitId) return
+                  hermesTurnArchived = true
+                  const rawRunId = overrides?.runId ?? messageRunId()
+                  const durableRunId =
+                    gatewayRunId ||
+                    (typeof rawRunId === 'string' &&
+                    isHermesDurableRunId(rawRunId)
+                      ? rawRunId.trim()
+                      : '') ||
+                    ''
+                  const targetSession =
+                    overrides?.sessionKey?.trim() || sessionKey
+                  const assistantText =
+                    overrides && 'assistantText' in overrides
+                      ? overrides.assistantText
+                      : assistantTextBuffer.trim() || null
                   void persistHermesTurnToDaemon({
-                    agentSessionId: sessionKey,
+                    agentSessionId: targetSession,
                     profileName: profileNameForCanonical || 'default',
                     clientSubmitId,
-                    userText:
-                      typeof body.message === 'string' ? body.message : message,
+                    userText: canonicalUserText,
+                    ...(durableRunId ? { hermesRunId: durableRunId } : {}),
+                    ...(assistantText !== null ? { assistantText } : {}),
+                    thinkingText: thinkingAccumulated.trim() || null,
+                    toolCalls:
+                      liveToolsById.size > 0
+                        ? Array.from(liveToolsById.values())
+                        : undefined,
+                    status,
+                    settled: true,
                   }).catch((err) => {
                     console.warn(
-                      '[send-stream] hermes daemon persist (user) failed',
+                      `[send-stream] hermes daemon archive (${status}) failed`,
                       err,
                     )
                   })
@@ -1453,13 +1493,15 @@ export const Route = createFileRoute('/api/send-stream')({
                             preview,
                           }),
                         )
-                        rememberLiveTool({
-                          toolCallId: translated.toolCallId,
-                          name: translated.name,
-                          phase: translated.phase,
-                          args: (translated as { args?: unknown }).args,
-                          result: (translated as { result?: string }).result,
-                        })
+                        if (translated.toolCallId) {
+                          rememberLiveTool({
+                            toolCallId: translated.toolCallId,
+                            name: translated.name,
+                            phase: translated.phase,
+                            args: (translated as { args?: unknown }).args,
+                            result: (translated as { result?: string }).result,
+                          })
+                        }
                         sendEvent('tool', translated)
                         skipPublish || publishChatEvent('tool', translated)
                         lastActivity = `Running: ${toolName.replace(/_/g, ' ')}`
@@ -1515,13 +1557,15 @@ export const Route = createFileRoute('/api/send-stream')({
                             result: translated.result,
                           }),
                         )
-                        rememberLiveTool({
-                          toolCallId: translated.toolCallId,
-                          name: translated.name,
-                          phase: translated.phase,
-                          args: (translated as { args?: unknown }).args,
-                          result: (translated as { result?: string }).result,
-                        })
+                        if (translated.toolCallId) {
+                          rememberLiveTool({
+                            toolCallId: translated.toolCallId,
+                            name: translated.name,
+                            phase: translated.phase,
+                            args: (translated as { args?: unknown }).args,
+                            result: (translated as { result?: string }).result,
+                          })
+                        }
                         sendEvent('tool', translated)
                         skipPublish || publishChatEvent('tool', translated)
                         return
@@ -1548,13 +1592,15 @@ export const Route = createFileRoute('/api/send-stream')({
                             result: translated.result,
                           }),
                         )
-                        rememberLiveTool({
-                          toolCallId: translated.toolCallId,
-                          name: translated.name,
-                          phase: translated.phase,
-                          args: (translated as { args?: unknown }).args,
-                          result: (translated as { result?: string }).result,
-                        })
+                        if (translated.toolCallId) {
+                          rememberLiveTool({
+                            toolCallId: translated.toolCallId,
+                            name: translated.name,
+                            phase: translated.phase,
+                            args: (translated as { args?: unknown }).args,
+                            result: (translated as { result?: string }).result,
+                          })
+                        }
                         sendEvent('tool', translated)
                         skipPublish || publishChatEvent('tool', translated)
                         lastActivity = `Completed: ${toolName.replace(/_/g, ' ')}`
@@ -1610,13 +1656,15 @@ export const Route = createFileRoute('/api/send-stream')({
                             result: translated.result,
                           }),
                         )
-                        rememberLiveTool({
-                          toolCallId: translated.toolCallId,
-                          name: translated.name,
-                          phase: translated.phase,
-                          args: (translated as { args?: unknown }).args,
-                          result: (translated as { result?: string }).result,
-                        })
+                        if (translated.toolCallId) {
+                          rememberLiveTool({
+                            toolCallId: translated.toolCallId,
+                            name: translated.name,
+                            phase: translated.phase,
+                            args: (translated as { args?: unknown }).args,
+                            result: (translated as { result?: string }).result,
+                          })
+                        }
                         sendEvent('tool', translated)
                         skipPublish || publishChatEvent('tool', translated)
                         return
@@ -1649,13 +1697,15 @@ export const Route = createFileRoute('/api/send-stream')({
                             result: translated.result,
                           }),
                         )
-                        rememberLiveTool({
-                          toolCallId: translated.toolCallId,
-                          name: translated.name,
-                          phase: translated.phase,
-                          args: (translated as { args?: unknown }).args,
-                          result: (translated as { result?: string }).result,
-                        })
+                        if (translated.toolCallId) {
+                          rememberLiveTool({
+                            toolCallId: translated.toolCallId,
+                            name: translated.name,
+                            phase: translated.phase,
+                            args: (translated as { args?: unknown }).args,
+                            result: (translated as { result?: string }).result,
+                          })
+                        }
                         sendEvent('tool', translated)
                         skipPublish || publishChatEvent('tool', translated)
                         return
@@ -1684,13 +1734,15 @@ export const Route = createFileRoute('/api/send-stream')({
                             result: translated.result,
                           }),
                         )
-                        rememberLiveTool({
-                          toolCallId: translated.toolCallId,
-                          name: translated.name,
-                          phase: translated.phase,
-                          args: (translated as { args?: unknown }).args,
-                          result: (translated as { result?: string }).result,
-                        })
+                        if (translated.toolCallId) {
+                          rememberLiveTool({
+                            toolCallId: translated.toolCallId,
+                            name: translated.name,
+                            phase: translated.phase,
+                            args: (translated as { args?: unknown }).args,
+                            result: (translated as { result?: string }).result,
+                          })
+                        }
                         sendEvent('tool', translated)
                         skipPublish || publishChatEvent('tool', translated)
                         return
@@ -1718,6 +1770,10 @@ export const Route = createFileRoute('/api/send-stream')({
                           runId,
                         })
                         closeStream()
+                        archiveHermesTurnOnce?.('failed', {
+                          sessionKey: sessionKeyFromEvent,
+                          runId,
+                        })
                         return
                       }
 
@@ -1834,56 +1890,14 @@ export const Route = createFileRoute('/api/send-stream')({
                           markRunStatus(runSessionKey, activeId, 'complete'),
                         )
                         if (runId) clearRunDetached(runId)
-                        let settledHistoryRevision = 0
-                        if (clientSubmitId) {
-                          // Prefer Hermes run_* — workspace UUID is not a durable
-                          // assistant host id and must not mint a second shell.
-                          // Await daemon persist so done carries historyRevision
-                          // for Tutti-style authoritative fence on the client.
-                          const durableRunId =
-                            gatewayRunId ||
-                            (typeof runId === 'string' &&
-                            isHermesDurableRunId(runId)
-                              ? runId.trim()
-                              : '') ||
-                            ''
-                          try {
-                            const persisted = await persistHermesTurnToDaemon({
-                              agentSessionId:
-                                sessionKeyFromEvent || sessionKey,
-                              profileName:
-                                profileNameForCanonical || 'default',
-                              clientSubmitId,
-                              ...(durableRunId
-                                ? { hermesRunId: durableRunId }
-                                : {}),
-                              assistantText: finalDisplayText.trim(),
-                              thinkingText:
-                                thinkingAccumulated.trim() || null,
-                              toolCalls:
-                                liveToolsById.size > 0
-                                  ? Array.from(liveToolsById.values())
-                                  : undefined,
-                              status: 'completed',
-                              settled: true,
-                            })
-                            if (persisted.ok && persisted.latestVersion > 0) {
-                              settledHistoryRevision = persisted.latestVersion
-                            }
-                          } catch (err) {
-                            console.warn(
-                              '[send-stream] hermes daemon persist (done) failed',
-                              err,
-                            )
-                          }
-                        }
+                        // Critical path: announce turn complete + close SSE so
+                        // Engine can settle busy. Daemon agent.db is display
+                        // side-storage — never block done/EOF on persist
+                        // (slow/hung bridge left UI busy after gateway settled).
                         const translated = {
                           state: 'complete',
                           sessionKey: sessionKeyFromEvent,
                           runId,
-                          ...(settledHistoryRevision > 0
-                            ? { historyRevision: settledHistoryRevision }
-                            : {}),
                           ...(doneContent.length > 0
                             ? {
                                 message: {
@@ -1896,6 +1910,11 @@ export const Route = createFileRoute('/api/send-stream')({
                         sendEvent('done', translated)
                         skipPublish || publishChatEvent('done', translated)
                         closeStream()
+                        archiveHermesTurnOnce?.('completed', {
+                          sessionKey: sessionKeyFromEvent,
+                          runId,
+                          assistantText: finalDisplayText.trim(),
+                        })
                       }
                     },
                   },
@@ -1915,6 +1934,7 @@ export const Route = createFileRoute('/api/send-stream')({
                 if (!streamClosed) {
                   sendEvent('error', { message: 'Stream timeout' })
                   closeStream()
+                  archiveHermesTurnOnce?.('failed')
                 }
               }, SEND_STREAM_RUN_TIMEOUT_MS)
             } catch (err) {
@@ -1926,6 +1946,9 @@ export const Route = createFileRoute('/api/send-stream')({
                   sessionKey,
                 })
                 closeStream()
+                archiveHermesTurnOnce?.(
+                  abortController.signal.aborted ? 'canceled' : 'failed',
+                )
               }
             }
           },

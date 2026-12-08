@@ -25,7 +25,10 @@ import {
   hermesCanonicalMessagesToChatHistory,
   listHermesCanonicalMessages,
 } from '../../server/hermes-canonical-store'
-import { resolveHermesDaemonSessionLookup } from '../../server/agorax-run-mapping'
+import {
+  patchAgoraxRunMapping,
+  resolveHermesDaemonSessionLookup,
+} from '../../server/agorax-run-mapping'
 
 function legacyCanonicalHistoryJson(
   sqliteSessionId: string,
@@ -85,14 +88,25 @@ export const Route = createFileRoute('/api/history')({
               let hit = await findHermesDaemonMessages({
                 candidateSessionIds: lookup.candidateSessionIds,
                 preferredProfile: profile,
+                mappedProfile: lookup.mappedProfile,
                 limit: limit > 0 ? limit : 1000,
               })
+              if (lookup.mapping && !lookup.mappedProfile && hit?.profileName) {
+                try {
+                  patchAgoraxRunMapping(lookup.mapping.agentSessionId, {
+                    profileName: hit.profileName,
+                  })
+                } catch {
+                  // Non-fatal cache healing
+                }
+              }
               // Mapped sessions display only daemon. Import state.db gaps into
               // daemon before treating empty/short pages as authoritative.
               if (mapped) {
                 const gatewaySessionId =
                   lookup.primarySessionId || sqliteSessionId
-                const backfillProfile = hit?.profileName || profile
+                const backfillProfile =
+                  hit?.profileName || lookup.mappedProfile || profile
                 const backfill = await ensureHermesDaemonBackfill({
                   gatewaySessionId,
                   profileName: backfillProfile,
@@ -103,6 +117,7 @@ export const Route = createFileRoute('/api/history')({
                   hit = await findHermesDaemonMessages({
                     candidateSessionIds: lookup.candidateSessionIds,
                     preferredProfile: backfillProfile,
+                    mappedProfile: backfillProfile,
                     limit: limit > 0 ? limit : 1000,
                   })
                 }

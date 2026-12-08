@@ -37,7 +37,10 @@ import {
   getRememberedOpenTurn,
 } from '@/screens/chat/lib/engine-user-prompt-ingest'
 import { createHermesSessionReconcilePort } from '@/lib/hermes-runtime/reconcile-port'
-import { isDaemonCanonicalHistory } from '@/lib/hermes-display-sot'
+import {
+  isDaemonCanonicalHistory,
+  shouldAuthoritativeReconcileAfterHermesSettle,
+} from '@/lib/hermes-display-sot'
 import type { AgoraxRunMapping } from '@/server/agent-runtime/hermes-native-bridge'
 import type { HermesSseEventName } from '@/lib/hermes-activity-adapter'
 import type { ChatMessage } from '@/screens/chat/types'
@@ -317,11 +320,17 @@ export function getHermesChatRuntime(
     throw new Error(`Unsupported Hermes command: ${command.type}`)
   }
 
+  const putMappingForProfile = (mapping: AgoraxRunMapping) =>
+    persistMapping({
+      ...mapping,
+      profileName: mapping.profileName?.trim() || hooks?.profileName?.trim() || id,
+    })
+
   const commandPort = createHermesCommandPort({
     workspaceId: id,
     profileName: hooks?.profileName,
     getMapping: fetchMapping,
-    putMapping: persistMapping,
+    putMapping: putMappingForProfile,
     takePendingSendOptions: (clientSubmitId) => {
       const fromHook = hooksRef.current?.takePendingSendOptions?.(clientSubmitId)
       if (fromHook) return fromHook
@@ -351,6 +360,9 @@ export function getHermesChatRuntime(
       requestedSessionKey === 'new' || requestedSessionKey === 'main',
     executeExtensionCommand,
     onSettledAuthoritativeReconcile: ({ agentSessionId, historyRevision }) => {
+      if (!shouldAuthoritativeReconcileAfterHermesSettle(historyRevision)) {
+        return
+      }
       requestSessionReconcile(agentSessionId, {
         authoritativeMessages: true,
         requiredHistoryRevision: historyRevision,
@@ -410,7 +422,7 @@ export function getHermesChatRuntime(
     coordinator,
     projectSnapshot,
     getMapping: fetchMapping,
-    putMapping: persistMapping,
+    putMapping: putMappingForProfile,
     ensureSessionHydrated(agentSessionId: string) {
       const sid = agentSessionId.trim()
       if (!sid) return

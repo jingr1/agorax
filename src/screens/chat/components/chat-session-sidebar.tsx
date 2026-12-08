@@ -54,22 +54,13 @@ const AGENTS_MIN_HEIGHT = 220
 const SESSION_MIN_HEIGHT = 180
 
 function prefetchSessionHistory(
-  queryClient: ReturnType<typeof useQueryClient>,
-  profileName: string,
-  sessionId: string,
+  _queryClient: ReturnType<typeof useQueryClient>,
+  _profileName: string,
+  _sessionId: string,
 ) {
-  if (!sessionId || sessionId === 'new') return
-  void queryClient.prefetchQuery({
-    queryKey: chatQueryKeys.history(sessionId, sessionId),
-    queryFn: () =>
-      fetchHistory({
-        sessionKey: sessionId,
-        friendlyId: sessionId,
-        profile: profileName,
-        limit: HISTORY_FIRST_PAINT_LIMIT,
-      }),
-    staleTime: 10_000,
-  })
+  // Hermes 1:1 reads history solely through Engine Reconcile
+  // (/api/hermes/engine/session/:id/{detail,messages}); skip legacy RQ
+  // /api/history prefetch so sidebar hover/click never double-fetches.
 }
 
 export const ChatSessionSidebar = memo(function ChatSessionSidebar({

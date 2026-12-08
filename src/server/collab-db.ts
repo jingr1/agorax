@@ -567,6 +567,12 @@ CREATE INDEX IF NOT EXISTS idx_hermes_turn_run_index_run
   ON hermes_turn_run_index(hermes_run_id);
 `,
   },
+  {
+    version: 15,
+    sql: `
+ALTER TABLE agorax_run_mapping ADD COLUMN profile_name TEXT;
+`,
+  },
 ]
 
 export function ensureCollabDb(dbPath: string = getCollabDbPath()): void {

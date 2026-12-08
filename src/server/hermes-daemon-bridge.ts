@@ -219,6 +219,7 @@ export async function persistHermesActivityToDaemon(input: {
   agentSessionId: string
   profileName?: string
   turnId?: string
+  batchImport?: boolean
   settled?: boolean
   outcome?: string
   messages: readonly HermesBridgeActivityMessage[]
@@ -231,7 +232,8 @@ export async function persistHermesActivityToDaemon(input: {
     return { ok: false, latestVersion: 0 }
   }
 
-  const turnId = input.turnId?.trim() || ''
+  const batchImport = input.batchImport === true
+  const turnId = batchImport ? '' : input.turnId?.trim() || ''
   const settled = input.settled !== false
   const workspaceId = hermesDaemonWorkspaceId(input.profileName)
   const path = `/v1/workspaces/${encodeURIComponent(workspaceId)}/hermes-bridge/sessions/${encodeURIComponent(agentSessionId)}/activity`
@@ -241,6 +243,7 @@ export async function persistHermesActivityToDaemon(input: {
     body: JSON.stringify({
       providerSessionId: agentSessionId,
       ...(turnId ? { turnId } : {}),
+      ...(batchImport ? { batchImport: true } : {}),
       phase: settled ? 'settled' : 'running',
       outcome: settled
         ? input.outcome?.trim() || 'completed'
@@ -353,6 +356,8 @@ export type HermesDaemonMessageHit = {
 export async function findHermesDaemonMessages(input: {
   candidateSessionIds: readonly string[]
   preferredProfile?: string | null
+  /** Recorded profile from agorax_run_mapping — enables O(1) direct hit. */
+  mappedProfile?: string | null
   afterVersion?: number
   limit?: number
 }): Promise<HermesDaemonMessageHit | null> {
@@ -361,7 +366,9 @@ export async function findHermesDaemonMessages(input: {
     .filter(Boolean)
   if (candidates.length === 0) return null
 
-  const profiles = listHermesDaemonProfileCandidates(input.preferredProfile)
+  const mapped = input.mappedProfile?.trim() || ''
+  const preferredInput = mapped || input.preferredProfile
+  const profiles = listHermesDaemonProfileCandidates(preferredInput)
   const preferred = profiles[0] ?? 'default'
   let preferredConfirmedEmpty = false
 
@@ -393,7 +400,22 @@ export async function findHermesDaemonMessages(input: {
     }
   }
 
-  for (const profileName of profiles.slice(1)) {
+  // When mappedProfile is explicitly recorded, check preferredProfile (if
+  // distinct) before falling back to scanning other profiles.
+  const remaining = profiles.slice(1)
+  const secondaryPreferred = input.preferredProfile?.trim() || ''
+  if (
+    mapped &&
+    secondaryPreferred &&
+    secondaryPreferred !== mapped &&
+    remaining.includes(secondaryPreferred)
+  ) {
+    const idx = remaining.indexOf(secondaryPreferred)
+    remaining.splice(idx, 1)
+    remaining.unshift(secondaryPreferred)
+  }
+
+  for (const profileName of remaining) {
     for (const daemonSessionId of candidates) {
       const page = await listHermesDaemonMessages({
         agentSessionId: daemonSessionId,
@@ -424,6 +446,7 @@ export type HermesDaemonDetailHit = {
 export async function findHermesDaemonSessionDetail(input: {
   candidateSessionIds: readonly string[]
   preferredProfile?: string | null
+  mappedProfile?: string | null
 }): Promise<HermesDaemonDetailHit | null> {
   const candidates = input.candidateSessionIds
     .map((id) => id.trim())
@@ -433,7 +456,10 @@ export async function findHermesDaemonSessionDetail(input: {
   const baseUrl = process.env.AGORAX_MANAGED_AGENT_URL?.trim()
   if (!baseUrl) return null
 
-  const profiles = listHermesDaemonProfileCandidates(input.preferredProfile)
+  const mapped = input.mappedProfile?.trim() || ''
+  const profiles = listHermesDaemonProfileCandidates(
+    mapped || input.preferredProfile,
+  )
   let lastNotFound: unknown = null
 
   for (const profileName of profiles) {
