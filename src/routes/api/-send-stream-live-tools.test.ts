@@ -5,7 +5,11 @@ import {
   collectSyntheticLiveThinkingText,
   collectSyntheticLiveToolEvents,
   createSyntheticLiveToolTracker,
+  isSyntheticFallbackToolCallId,
+  upsertLiveToolEntry,
+  type LiveToolRecord,
 } from './-send-stream-live-tools'
+import { buildSessionMessagesPath } from '../../server/hermes-api'
 import {
   consumeInlineThinking,
   extractReasoningFromGatewayEvent,
@@ -342,5 +346,153 @@ describe('collectSyntheticLiveToolEvents', () => {
         runId: 'run-1',
       },
     ])
+  })
+})
+
+describe('upsertLiveToolEntry deduplication', () => {
+  it('replaces synthetic runId:toolName placeholder when real tool_call_id arrives', () => {
+    const liveToolsById = new Map<string, LiveToolRecord>()
+    const runId = 'run_83355d94a44d'
+
+    // Live gateway SSE omits tool_call_id -> synthetic fallback id.
+    upsertLiveToolEntry(
+      liveToolsById,
+      {
+        toolCallId: `${runId}:read_file`,
+        name: 'read_file',
+        phase: 'calling',
+        args: { path: 'a.py' },
+      },
+      runId,
+    )
+    expect(Array.from(liveToolsById.keys())).toEqual([`${runId}:read_file`])
+
+    // Poller/backfill discovers the real persisted tool_call.id.
+    upsertLiveToolEntry(
+      liveToolsById,
+      {
+        toolCallId: 'read_file_126_fc36ae43',
+        name: 'read_file',
+        phase: 'complete',
+        result: 'ok',
+      },
+      runId,
+    )
+
+    expect(Array.from(liveToolsById.keys())).toEqual(['read_file_126_fc36ae43'])
+    expect(liveToolsById.get('read_file_126_fc36ae43')).toEqual({
+      id: 'read_file_126_fc36ae43',
+      name: 'read_file',
+      phase: 'complete',
+      args: { path: 'a.py' },
+      result: 'ok',
+    })
+  })
+
+  it('does not resurrect a synthetic placeholder on late live tool.completed after real id exists', () => {
+    const liveToolsById = new Map<string, LiveToolRecord>()
+    const runId = 'run_abc123'
+
+    upsertLiveToolEntry(
+      liveToolsById,
+      {
+        toolCallId: 'terminal_1_aa',
+        name: 'terminal',
+        phase: 'calling',
+        args: { command: 'pytest' },
+      },
+      runId,
+    )
+
+    // Late live SSE completion with synthetic fallback id enriches real record instead of duplicating.
+    upsertLiveToolEntry(
+      liveToolsById,
+      {
+        toolCallId: `${runId}:terminal`,
+        name: 'terminal',
+        phase: 'complete',
+        result: '5 passed',
+      },
+      runId,
+    )
+
+    expect(liveToolsById.size).toBe(1)
+    expect(liveToolsById.get('terminal_1_aa')).toEqual({
+      id: 'terminal_1_aa',
+      name: 'terminal',
+      phase: 'complete',
+      args: { command: 'pytest' },
+      result: '5 passed',
+    })
+  })
+
+  it('keeps multiple real calls of the same tool without leaking synthetic placeholders', () => {
+    const liveToolsById = new Map<string, LiveToolRecord>()
+    const runId = 'run_multi'
+
+    upsertLiveToolEntry(
+      liveToolsById,
+      { toolCallId: `${runId}:read_file`, name: 'read_file', phase: 'calling' },
+      runId,
+    )
+    upsertLiveToolEntry(
+      liveToolsById,
+      { toolCallId: 'read_file_1', name: 'read_file', phase: 'complete', result: 'r1' },
+      runId,
+    )
+    upsertLiveToolEntry(
+      liveToolsById,
+      { toolCallId: `${runId}:read_file`, name: 'read_file', phase: 'calling' },
+      runId,
+    )
+    upsertLiveToolEntry(
+      liveToolsById,
+      { toolCallId: 'read_file_2', name: 'read_file', phase: 'complete', result: 'r2' },
+      runId,
+    )
+
+    expect(Array.from(liveToolsById.keys())).toEqual(['read_file_1', 'read_file_2'])
+  })
+
+  it('retains live-only synthetic tool calls when no persisted id arrives', () => {
+    const liveToolsById = new Map<string, LiveToolRecord>()
+    const runId = 'run_liveonly'
+
+    upsertLiveToolEntry(
+      liveToolsById,
+      { toolCallId: `${runId}:web_search`, name: 'web_search', phase: 'calling' },
+      runId,
+    )
+    upsertLiveToolEntry(
+      liveToolsById,
+      {
+        toolCallId: `${runId}:web_search`,
+        name: 'web_search',
+        phase: 'complete',
+        result: 'hits',
+      },
+      runId,
+    )
+
+    expect(isSyntheticFallbackToolCallId(`${runId}:web_search`, 'web_search', runId)).toBe(true)
+    expect(isSyntheticFallbackToolCallId('web_search_1', 'web_search', runId)).toBe(false)
+    expect(liveToolsById.size).toBe(1)
+    expect(liveToolsById.get(`${runId}:web_search`)?.phase).toBe('complete')
+  })
+})
+
+describe('buildSessionMessagesPath', () => {
+  it('omits query params when no pagination options are provided', () => {
+    expect(buildSessionMessagesPath('sess-1')).toBe('/api/sessions/sess-1/messages')
+  })
+
+  it('encodes incremental offset, limit, and order options', () => {
+    expect(
+      buildSessionMessagesPath('sess-1', {
+        order: 'oldest',
+        offset: 54,
+        limit: 200,
+      }),
+    ).toBe('/api/sessions/sess-1/messages?limit=200&offset=54&order=oldest')
   })
 })

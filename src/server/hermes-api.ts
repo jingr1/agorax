@@ -173,14 +173,49 @@ export async function listSessions(
   return resp.items ?? resp.data ?? []
 }
 
+export type GetMessagesOptions = {
+  limit?: number
+  offset?: number
+  order?: 'oldest' | 'latest'
+}
+
+export function buildSessionMessagesPath(
+  sessionId: string,
+  opts?: GetMessagesOptions,
+): string {
+  const base = `/api/sessions/${sessionId}/messages`
+  if (!opts) return base
+  const params = new URLSearchParams()
+  if (
+    typeof opts.limit === 'number' &&
+    Number.isFinite(opts.limit) &&
+    opts.limit > 0
+  ) {
+    params.set('limit', String(Math.trunc(opts.limit)))
+  }
+  if (
+    typeof opts.offset === 'number' &&
+    Number.isFinite(opts.offset) &&
+    opts.offset >= 0
+  ) {
+    params.set('offset', String(Math.trunc(opts.offset)))
+  }
+  if (opts.order === 'oldest' || opts.order === 'latest') {
+    params.set('order', opts.order)
+  }
+  const qs = params.toString()
+  return qs ? `${base}?${qs}` : base
+}
+
 export async function getSession(sessionId: string): Promise<HermesSession> {
   if (useDashboardSessions()) {
     return getDashboardSession(sessionId) as Promise<HermesSession>
   }
-  const resp = await hermesGet<{ session: HermesSession }>(
-    `/api/sessions/${sessionId}`,
-  )
-  return resp.session
+  const resp = await hermesGet<{
+    session?: HermesSession
+    data?: HermesSession
+  }>(`/api/sessions/${sessionId}`)
+  return resp.session ?? resp.data ?? (resp as HermesSession)
 }
 
 export async function createSession(opts?: {
@@ -231,17 +266,38 @@ export async function deleteSession(sessionId: string): Promise<void> {
 
 export async function getMessages(
   sessionId: string,
+  opts?: GetMessagesOptions,
 ): Promise<Array<HermesMessage>> {
   if (useDashboardSessions()) {
     const resp = await getDashboardSessionMessages(sessionId)
-    return resp.messages as Array<HermesMessage>
+    const all = (resp.messages ?? []) as Array<HermesMessage>
+    if (!opts) return all
+    const offset =
+      typeof opts.offset === 'number' &&
+      Number.isFinite(opts.offset) &&
+      opts.offset > 0
+        ? Math.trunc(opts.offset)
+        : 0
+    const limit =
+      typeof opts.limit === 'number' &&
+      Number.isFinite(opts.limit) &&
+      opts.limit > 0
+        ? Math.trunc(opts.limit)
+        : undefined
+    if (opts.order === 'latest' && limit !== undefined) {
+      const end = Math.max(0, all.length - offset)
+      return all.slice(Math.max(0, end - limit), end)
+    }
+    return limit !== undefined
+      ? all.slice(offset, offset + limit)
+      : all.slice(offset)
   }
   const resp = await hermesGet<{
     items?: Array<HermesMessage>
     data?: Array<HermesMessage>
     messages?: Array<HermesMessage>
     total?: number
-  }>(`/api/sessions/${sessionId}/messages`)
+  }>(buildSessionMessagesPath(sessionId, opts))
   // Gateway (OpenAI-compat) returns { object: 'list', data: [...] }; dashboard / older
   // shape uses { items: [...] }; some message endpoints use { messages: [...] }.
   // Accept any, and never return undefined (callers read .length / .map / .slice).

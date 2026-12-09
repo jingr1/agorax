@@ -236,3 +236,119 @@ export function collectSyntheticLiveThinkingText(
   if (chunks.length === 0) return ''
   return chunks.reduce((best, next) => (next.length > best.length ? next : best))
 }
+
+export type LiveToolRecord = {
+  id: string
+  name: string
+  phase: string
+  args?: unknown
+  result?: string
+}
+
+/**
+ * True when a toolCallId was synthesized by `getToolCallId` because the
+ * gateway SSE payload omitted `tool_call_id` (`${runId}:${toolName}` or
+ * `run:${toolName}`).
+ */
+export function isSyntheticFallbackToolCallId(
+  id: string,
+  name: string,
+  runId?: string | null,
+): boolean {
+  const trimmedId = id.trim()
+  const trimmedName = name.trim()
+  if (!trimmedId || !trimmedName) return false
+  if (trimmedId === `run:${trimmedName}`) return true
+  const trimmedRunId = typeof runId === 'string' ? runId.trim() : ''
+  if (trimmedRunId && trimmedId === `${trimmedRunId}:${trimmedName}`) {
+    return true
+  }
+  return trimmedId.startsWith('run_') && trimmedId.endsWith(`:${trimmedName}`)
+}
+
+/**
+ * Maintain `liveToolsById` without duplicating tool rows in daemon `agent.db`.
+ *
+ * Live gateway `tool.*` events often omit `tool_call_id`, so `getToolCallId`
+ * synthesizes `${runId}:${toolName}`. When the session poller or completion
+ * backfill later reads the real persisted `tool_call.id`, this helper merges
+ * any fields from the synthetic placeholder and deletes the placeholder key.
+ */
+export function upsertLiveToolEntry(
+  liveToolsById: Map<string, LiveToolRecord>,
+  tool: {
+    toolCallId: string
+    name: string
+    phase: string
+    args?: unknown
+    result?: string
+  },
+  runId?: string | null,
+): void {
+  const id = tool.toolCallId.trim()
+  if (!id) return
+  const name = tool.name.trim() || 'tool'
+  const isSynthetic = isSyntheticFallbackToolCallId(id, name, runId)
+
+  if (!isSynthetic) {
+    // Reconcile and remove any synthetic fallback placeholder for this tool name.
+    let fallback: LiveToolRecord | undefined
+    for (const [existingId, existing] of liveToolsById) {
+      if (
+        existing.name === name &&
+        isSyntheticFallbackToolCallId(existingId, existing.name, runId)
+      ) {
+        fallback = existing
+        liveToolsById.delete(existingId)
+      }
+    }
+    const prev = liveToolsById.get(id)
+    liveToolsById.set(id, {
+      id,
+      name: name || prev?.name || fallback?.name || 'tool',
+      phase: tool.phase || prev?.phase || fallback?.phase || 'calling',
+      args: tool.args ?? prev?.args ?? fallback?.args,
+      result:
+        typeof tool.result === 'string'
+          ? tool.result
+          : (prev?.result ?? fallback?.result),
+    })
+    return
+  }
+
+  const prev = liveToolsById.get(id)
+  if (!prev && (tool.phase === 'complete' || tool.phase === 'error')) {
+    // A real persisted id already replaced this synthetic placeholder; enrich
+    // the latest real record for the same tool name instead of resurrecting a
+    // duplicate synthetic row.
+    let latestReal: LiveToolRecord | undefined
+    for (const [existingId, existing] of liveToolsById) {
+      if (
+        existing.name === name &&
+        !isSyntheticFallbackToolCallId(existingId, existing.name, runId)
+      ) {
+        latestReal = existing
+      }
+    }
+    if (latestReal) {
+      liveToolsById.set(latestReal.id, {
+        ...latestReal,
+        phase: latestReal.phase === 'calling' ? tool.phase : latestReal.phase,
+        args: latestReal.args ?? tool.args,
+        result:
+          typeof latestReal.result === 'string'
+            ? latestReal.result
+            : tool.result,
+      })
+      return
+    }
+  }
+
+  liveToolsById.set(id, {
+    id,
+    name: name || prev?.name || 'tool',
+    phase: tool.phase || prev?.phase || 'calling',
+    args: tool.args ?? prev?.args,
+    result: typeof tool.result === 'string' ? tool.result : prev?.result,
+  })
+}

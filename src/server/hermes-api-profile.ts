@@ -18,6 +18,10 @@
 import { getProfileGatewayUrl, isGatewayPoolEnabled } from './gateway-ports'
 import { readProfileApiServerKey } from './gateway-capabilities'
 import {
+  buildSessionMessagesPath,
+  type GetMessagesOptions,
+} from './hermes-api'
+import {
   readModelProviderFromConfig,
   resolveProfileHermesHome,
 } from './profiles-browser'
@@ -83,7 +87,10 @@ export interface HermesApiClient {
     model?: string
     provider?: string
   }): Promise<HermesSession>
-  getMessages(sessionId: string): Promise<Array<HermesMessage>>
+  getMessages(
+    sessionId: string,
+    opts?: GetMessagesOptions,
+  ): Promise<Array<HermesMessage>>
   getSession?(sessionId: string): Promise<HermesSession>
   sendChat(
     sessionId: string,
@@ -277,14 +284,17 @@ function buildClient(profileName: string, baseUrl: string): HermesApiClient {
         return session
       }),
 
-    getMessages: (sessionId) =>
+    getMessages: (sessionId, opts) =>
       profileFetch<{
         items?: Array<HermesMessage>
         data?: Array<HermesMessage>
         messages?: Array<HermesMessage>
-      }>(profileName, url, 'GET', `/api/sessions/${sessionId}/messages`).then(
-        (resp) => resp.items ?? resp.data ?? resp.messages ?? [],
-      ),
+      }>(
+        profileName,
+        url,
+        'GET',
+        buildSessionMessagesPath(sessionId, opts),
+      ).then((resp) => resp.items ?? resp.data ?? resp.messages ?? []),
 
     getSession: (sessionId) =>
       profileFetch<{ session?: HermesSession; data?: HermesSession }>(

@@ -58,6 +58,7 @@ import {
   ensureSessionsCapability,
   getGatewayCapabilities,
   getMessages as getSessionMessagesFromAgent,
+  getSession as getSessionFromAgent,
   listSessions,
   setSessionModel,
   streamChat,
@@ -68,8 +69,13 @@ import {
   collectSyntheticLiveToolEvents,
   collectSyntheticLiveThinkingText,
   createSyntheticLiveToolTracker,
+  upsertLiveToolEntry,
+  type LiveToolRecord,
 } from './-send-stream-live-tools'
-import { persistHermesTurnToDaemon } from '../../server/hermes-daemon-bridge'
+import {
+  persistHermesTurnToDaemon,
+  type HermesBridgePersistResult,
+} from '../../server/hermes-daemon-bridge'
 import type {
   OpenAICompatContentPart,
   OpenAICompatMessage,
@@ -275,7 +281,7 @@ export const Route = createFileRoute('/api/send-stream')({
                 runId?: string | null
                 assistantText?: string | null
               },
-            ) => void)
+            ) => Promise<HermesBridgePersistResult | null>)
           | null = null
 
         function handleClientDisconnect() {
@@ -934,51 +940,77 @@ export const Route = createFileRoute('/api/send-stream')({
               // already on an event payload. `calling` goes out as soon as the
               // call is persisted; the tracker dedupes against live events.
               const syntheticLiveToolTracker = createSyntheticLiveToolTracker()
-              const liveToolsById = new Map<
-                string,
-                {
-                  id: string
+              const liveToolsById = new Map<string, LiveToolRecord>()
+              let sawLiveToolEvent = false
+              const rememberLiveTool = (
+                tool: {
+                  toolCallId: string
                   name: string
                   phase: string
                   args?: unknown
                   result?: string
+                },
+                source: 'live' | 'synthetic' = 'live',
+              ) => {
+                if (source === 'live') {
+                  sawLiveToolEvent = true
                 }
-              >()
-              const rememberLiveTool = (tool: {
-                toolCallId: string
-                name: string
-                phase: string
-                args?: unknown
-                result?: string
-              }) => {
-                const id = tool.toolCallId.trim()
-                if (!id) return
-                const prev = liveToolsById.get(id)
-                liveToolsById.set(id, {
-                  id,
-                  name: tool.name || prev?.name || 'tool',
-                  phase: tool.phase || prev?.phase || 'calling',
-                  args: tool.args ?? prev?.args,
-                  result:
-                    typeof tool.result === 'string'
-                      ? tool.result
-                      : prev?.result,
-                })
+                upsertLiveToolEntry(liveToolsById, tool, messageRunId())
               }
               let lastSyntheticThinkingEmitted = ''
               let liveRunActive = true
-              const livePollIntervalMs = 800
+              const wakeLivePollerRef: { current: (() => void) | null } = {
+                current: null,
+              }
+              const sleepForLivePoll = (ms: number) =>
+                new Promise<void>((resolve) => {
+                  if (!liveRunActive || streamClosed) {
+                    resolve()
+                    return
+                  }
+                  const timer = setTimeout(() => {
+                    wakeLivePollerRef.current = null
+                    resolve()
+                  }, ms)
+                  wakeLivePollerRef.current = () => {
+                    clearTimeout(timer)
+                    wakeLivePollerRef.current = null
+                    resolve()
+                  }
+                })
+              const LIVE_POLL_INTERVAL_MS = 1_500
+              const LIVE_POLL_BACKOFF_INTERVAL_MS = 4_000
+              const LIVE_POLL_PAGE_LIMIT = 200
               // Snapshot the session message count at run-start so the poller
-              // and the post-run backfill only consider messages persisted by
-              // THIS run. Without this, "the most recent assistant with
-              // tool_calls" can resolve to the previous turn, surfacing stale
-              // tool cards (off-by-one-turn bug).
+              // and the post-run backfill only read messages persisted by THIS
+              // run (via ?order=oldest&offset=liveBaselineCount) instead of
+              // re-downloading the entire session history every poll tick.
               let liveBaselineCount = 0
               try {
-                const baseline = (await getSessionMessagesFromAgent(
-                  sessionKey,
-                )) as unknown as Array<Record<string, unknown>>
-                if (Array.isArray(baseline)) liveBaselineCount = baseline.length
+                const meta = (await getSessionFromAgent(sessionKey)) as
+                  | (Record<string, unknown> & {
+                      message_count?: unknown
+                      parent_session_id?: unknown
+                    })
+                  | undefined
+                const hasParentLineage =
+                  typeof meta?.parent_session_id === 'string' &&
+                  meta.parent_session_id.trim().length > 0
+                if (
+                  !hasParentLineage &&
+                  typeof meta?.message_count === 'number' &&
+                  Number.isFinite(meta.message_count) &&
+                  meta.message_count >= 0
+                ) {
+                  liveBaselineCount = Math.trunc(meta.message_count)
+                } else {
+                  const baseline = (await getSessionMessagesFromAgent(
+                    sessionKey,
+                  )) as unknown as Array<Record<string, unknown>>
+                  if (Array.isArray(baseline)) {
+                    liveBaselineCount = baseline.length
+                  }
+                }
               } catch {
                 liveBaselineCount = 0
               }
@@ -1016,24 +1048,27 @@ export const Route = createFileRoute('/api/send-stream')({
               }
 
               const livePollerPromise = (async () => {
+                // Give streamChat a head start before the first incremental poll
+                // so we never issue a guaranteed-empty request at t=0.
+                await sleepForLivePoll(1_000)
                 while (liveRunActive) {
                   if (!liveRunActive || streamClosed) break
+                  const pollDelay = sawLiveToolEvent
+                    ? LIVE_POLL_BACKOFF_INTERVAL_MS
+                    : LIVE_POLL_INTERVAL_MS
                   try {
-                    const allMsgs = (await getSessionMessagesFromAgent(
+                    // Incremental fetch: only request messages added since
+                    // liveBaselineCount instead of pulling the full history.
+                    const msgs = (await getSessionMessagesFromAgent(
                       sessionKey,
+                      {
+                        order: 'oldest',
+                        offset: liveBaselineCount,
+                        limit: LIVE_POLL_PAGE_LIMIT,
+                      },
                     )) as unknown as Array<Record<string, unknown>>
-                    if (!Array.isArray(allMsgs) || allMsgs.length === 0) {
-                      await new Promise((r) =>
-                        setTimeout(r, livePollIntervalMs),
-                      )
-                      continue
-                    }
-                    // Only inspect messages added on or after this run started.
-                    const msgs = allMsgs.slice(liveBaselineCount)
-                    if (msgs.length === 0) {
-                      await new Promise((r) =>
-                        setTimeout(r, livePollIntervalMs),
-                      )
+                    if (!Array.isArray(msgs) || msgs.length === 0) {
+                      await sleepForLivePoll(pollDelay)
                       continue
                     }
                     const syntheticThinking =
@@ -1064,13 +1099,13 @@ export const Route = createFileRoute('/api/send-stream')({
                       runId: messageRunId(),
                     })
                     for (const synthetic of syntheticEvents) {
-                      rememberLiveTool(synthetic)
+                      rememberLiveTool(synthetic, 'synthetic')
                       sendEvent('tool', synthetic)
                     }
                   } catch {
                     // Best-effort polling; ignore transient errors.
                   }
-                  await new Promise((r) => setTimeout(r, livePollIntervalMs))
+                  await sleepForLivePoll(pollDelay)
                 }
               })()
 
@@ -1116,7 +1151,9 @@ export const Route = createFileRoute('/api/send-stream')({
                 // live turns that poisoned future submits with 400.
                 let hermesTurnArchived = false
                 archiveHermesTurnOnce = (status, overrides) => {
-                  if (hermesTurnArchived || !clientSubmitId) return
+                  if (hermesTurnArchived || !clientSubmitId) {
+                    return Promise.resolve(null)
+                  }
                   hermesTurnArchived = true
                   const rawRunId = overrides?.runId ?? messageRunId()
                   const durableRunId =
@@ -1128,13 +1165,15 @@ export const Route = createFileRoute('/api/send-stream')({
                     ''
                   const targetSession =
                     overrides?.sessionKey?.trim() || sessionKey
+                  const targetProfile = profileNameForCanonical || 'default'
                   const assistantText =
                     overrides && 'assistantText' in overrides
                       ? overrides.assistantText
                       : assistantTextBuffer.trim() || null
-                  void persistHermesTurnToDaemon({
+                  const wasDetached = streamClosed || detachedHandoff
+                  return persistHermesTurnToDaemon({
                     agentSessionId: targetSession,
-                    profileName: profileNameForCanonical || 'default',
+                    profileName: targetProfile,
                     clientSubmitId,
                     userText: canonicalUserText,
                     ...(durableRunId ? { hermesRunId: durableRunId } : {}),
@@ -1146,12 +1185,31 @@ export const Route = createFileRoute('/api/send-stream')({
                         : undefined,
                     status,
                     settled: true,
-                  }).catch((err) => {
-                    console.warn(
-                      `[send-stream] hermes daemon archive (${status}) failed`,
-                      err,
-                    )
                   })
+                    .then((result) => {
+                      // Broadcast AFTER daemon agent.db commit so any client
+                      // that detached mid-run (navigated away and came back)
+                      // can reconcile immediately with a consistent revision.
+                      if (result.ok) {
+                        publishChatEvent('hermes_turn_archived', {
+                          sessionKey: targetSession,
+                          profileName: targetProfile,
+                          runId: durableRunId || undefined,
+                          clientSubmitId,
+                          status,
+                          latestVersion: result.latestVersion,
+                          detached: wasDetached,
+                        })
+                      }
+                      return result
+                    })
+                    .catch((err) => {
+                      console.warn(
+                        `[send-stream] hermes daemon archive (${status}) failed`,
+                        err,
+                      )
+                      return null
+                    })
                 }
                 await streamChat(
                   sessionKey,
@@ -1790,31 +1848,34 @@ export const Route = createFileRoute('/api/send-stream')({
                             sessionKeyFromEvent ||
                             ''
                           if (sid) {
-                            let persistedMessages: Array<
-                              Record<string, unknown>
-                            > = []
+                            let recent: Array<Record<string, unknown>> = []
                             try {
-                              persistedMessages =
-                                (await getSessionMessagesFromAgent(
+                              // Incremental backfill: only fetch messages added
+                              // since liveBaselineCount. If mid-turn compaction
+                              // shrank the session below liveBaselineCount, fall
+                              // back to a bounded tail window instead of all 500.
+                              recent = (await getSessionMessagesFromAgent(sid, {
+                                order: 'oldest',
+                                offset: liveBaselineCount,
+                                limit: LIVE_POLL_PAGE_LIMIT,
+                              })) as unknown as Array<Record<string, unknown>>
+                              if (
+                                (!Array.isArray(recent) ||
+                                  recent.length === 0) &&
+                                liveBaselineCount > 0
+                              ) {
+                                recent = (await getSessionMessagesFromAgent(
                                   sid,
+                                  {
+                                    order: 'latest',
+                                    limit: 60,
+                                  },
                                 )) as unknown as Array<Record<string, unknown>>
+                              }
                             } catch {
-                              persistedMessages = []
+                              recent = []
                             }
-                            // Walk back to the most recent assistant message in
-                            // this run; tool_calls are siblings on it. Also
-                            // collect tool_result entries that immediately
-                            // follow it so we can pair input/output.
-                            // Use the per-run baseline so we never read tool
-                            // calls from a previous turn.
-                            const sliceFrom = Math.max(
-                              0,
-                              Math.min(
-                                liveBaselineCount,
-                                Math.max(0, persistedMessages.length - 1),
-                              ),
-                            )
-                            const recent = persistedMessages.slice(sliceFrom)
+                            if (!Array.isArray(recent)) recent = []
                             let lastAssistantIndex = -1
                             for (let i = recent.length - 1; i >= 0; i--) {
                               const m = recent[i]
@@ -1824,17 +1885,6 @@ export const Route = createFileRoute('/api/send-stream')({
                               }
                             }
                             if (lastAssistantIndex >= 0) {
-                              const lastAssistant = recent[lastAssistantIndex]
-                              const rawToolCalls = (lastAssistant.tool_calls ??
-                                (lastAssistant as any).toolCalls) as
-                                | Array<Record<string, unknown>>
-                                | undefined
-                              const toolCalls =
-                                Array.isArray(rawToolCalls) &&
-                                rawToolCalls.length
-                                  ? rawToolCalls
-                                  : []
-
                               const syntheticEvents =
                                 collectSyntheticLiveToolEvents({
                                   messages: recent,
@@ -1852,7 +1902,7 @@ export const Route = createFileRoute('/api/send-stream')({
                                     result: synthetic.result,
                                   }),
                                 )
-                                rememberLiveTool(synthetic)
+                                rememberLiveTool(synthetic, 'synthetic')
                                 sendEvent('tool', synthetic)
                                 skipPublish ||
                                   publishChatEvent('tool', synthetic)
@@ -1886,42 +1936,72 @@ export const Route = createFileRoute('/api/send-stream')({
                             text: finalDisplayText.trim(),
                           })
                         }
-                        persistActiveRun((runSessionKey, activeId) =>
-                          markRunStatus(runSessionKey, activeId, 'complete'),
-                        )
-                        if (runId) clearRunDetached(runId)
-                        // Critical path: announce turn complete + close SSE so
-                        // Engine can settle busy. Daemon agent.db is display
-                        // side-storage — never block done/EOF on persist
-                        // (slow/hung bridge left UI busy after gateway settled).
-                        const translated = {
-                          state: 'complete',
-                          sessionKey: sessionKeyFromEvent,
-                          runId,
-                          ...(doneContent.length > 0
-                            ? {
-                                message: {
-                                  role: 'assistant',
-                                  content: doneContent,
-                                },
-                              }
-                            : {}),
+                        const isDetachedCompletion =
+                          streamClosed || detachedHandoff
+                        if (isDetachedCompletion) {
+                          // Detached handoff: commit daemon agent.db BEFORE
+                          // flipping active-run to complete (bounded by 4s so
+                          // an unreachable daemon never stalls cleanup).
+                          const archivePromise = archiveHermesTurnOnce?.(
+                            'completed',
+                            {
+                              sessionKey: sessionKeyFromEvent,
+                              runId,
+                              assistantText: finalDisplayText.trim(),
+                            },
+                          )
+                          if (archivePromise) {
+                            await Promise.race([
+                              archivePromise,
+                              new Promise<null>((resolve) =>
+                                setTimeout(() => resolve(null), 4_000),
+                              ),
+                            ])
+                          }
+                          persistActiveRun((runSessionKey, activeId) =>
+                            markRunStatus(runSessionKey, activeId, 'complete'),
+                          )
+                          if (runId) clearRunDetached(runId)
+                          closeStream()
+                        } else {
+                          persistActiveRun((runSessionKey, activeId) =>
+                            markRunStatus(runSessionKey, activeId, 'complete'),
+                          )
+                          if (runId) clearRunDetached(runId)
+                          // Critical path: announce turn complete + close SSE so
+                          // Engine can settle busy. Daemon agent.db is display
+                          // side-storage — never block done/EOF on persist
+                          // (slow/hung bridge left UI busy after gateway settled).
+                          const translated = {
+                            state: 'complete',
+                            sessionKey: sessionKeyFromEvent,
+                            runId,
+                            ...(doneContent.length > 0
+                              ? {
+                                  message: {
+                                    role: 'assistant',
+                                    content: doneContent,
+                                  },
+                                }
+                              : {}),
+                          }
+                          sendEvent('done', translated)
+                          skipPublish || publishChatEvent('done', translated)
+                          closeStream()
+                          void archiveHermesTurnOnce?.('completed', {
+                            sessionKey: sessionKeyFromEvent,
+                            runId,
+                            assistantText: finalDisplayText.trim(),
+                          })
                         }
-                        sendEvent('done', translated)
-                        skipPublish || publishChatEvent('done', translated)
-                        closeStream()
-                        archiveHermesTurnOnce?.('completed', {
-                          sessionKey: sessionKeyFromEvent,
-                          runId,
-                          assistantText: finalDisplayText.trim(),
-                        })
                       }
                     },
                   },
                 )
               } finally {
-                // Stop the mid-run tool poller and let it drain.
+                // Stop the mid-run tool poller immediately and let it drain.
                 liveRunActive = false
+                wakeLivePollerRef.current?.()
                 try {
                   await livePollerPromise
                 } catch {
@@ -1934,21 +2014,26 @@ export const Route = createFileRoute('/api/send-stream')({
                 if (!streamClosed) {
                   sendEvent('error', { message: 'Stream timeout' })
                   closeStream()
-                  archiveHermesTurnOnce?.('failed')
+                  void archiveHermesTurnOnce?.('failed')
                 }
               }, SEND_STREAM_RUN_TIMEOUT_MS)
             } catch (err) {
+              const errorMsg = normalizeClaudeErrorMessage(err)
               // Only send error if stream hasn't already completed successfully
               if (!streamClosed) {
-                const errorMsg = normalizeClaudeErrorMessage(err)
                 sendEvent('error', {
                   message: errorMsg,
                   sessionKey,
                 })
                 closeStream()
-                archiveHermesTurnOnce?.(
+                void archiveHermesTurnOnce?.(
                   abortController.signal.aborted ? 'canceled' : 'failed',
                 )
+              } else if (detachedHandoff && !userStopped) {
+                persistActiveRun((runSessionKey, activeId) =>
+                  markRunStatus(runSessionKey, activeId, 'error', errorMsg),
+                )
+                void archiveHermesTurnOnce?.('failed')
               }
             }
           },

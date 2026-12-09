@@ -41,7 +41,12 @@ import {
   shouldHandoffStreamOnProfileNav,
   shouldSettleWaitingFromActiveRun,
 } from './chat-screen-utils'
-import { useHermesEngineChatState } from './hooks/use-hermes-engine-chat'
+import { selectSessionMessages } from '@agorax/agent-activity-core'
+import {
+  shouldReconcileOnHermesEventsReconnect,
+  shouldReconcileOnHermesTurnArchived,
+  useHermesEngineChatState,
+} from './hooks/use-hermes-engine-chat'
 import { createHermesChatSession } from './lib/create-hermes-chat-session'
 import { AgentInteractionPanel } from './components/agent-interaction-panel'
 import {
@@ -61,7 +66,10 @@ import {
   queuedMessageCount,
 } from './lib/session-message-queue'
 import { isChatTurnBusyGateOpen } from './lib/chat-turn-busy-gate'
-import { clearRememberedOpenTurn } from './lib/engine-user-prompt-ingest'
+import {
+  clearRememberedOpenTurn,
+  getRememberedOpenTurn,
+} from './lib/engine-user-prompt-ingest'
 import {
   appendHistoryMessage,
   chatQueryKeys,
@@ -692,8 +700,41 @@ export function ChatScreen({
     waitingForResponseRef.current = waitingForResponse
   }, [waitingForResponse])
 
+  const hermesEventsCallbackRef = useRef<{
+    onTurnArchived: (payload: {
+      sessionKey?: unknown
+      runId?: unknown
+      latestVersion?: unknown
+      detached?: unknown
+    }) => void
+    onReconnect: () => void
+  }>({
+    onTurnArchived: () => {},
+    onReconnect: () => {},
+  })
+
   useEffect(() => {
     const events = new EventSource('/api/events')
+    let connectedCount = 0
+    const onConnected = () => {
+      connectedCount += 1
+      if (connectedCount > 1) {
+        hermesEventsCallbackRef.current.onReconnect()
+      }
+    }
+    const onHermesTurnArchived = (event: MessageEvent) => {
+      try {
+        const payload = JSON.parse(event.data) as {
+          sessionKey?: unknown
+          runId?: unknown
+          latestVersion?: unknown
+          detached?: unknown
+        }
+        hermesEventsCallbackRef.current.onTurnArchived(payload)
+      } catch {
+        // Ignore malformed event payloads.
+      }
+    }
     const onActivity = (event: MessageEvent) => {
       // Only populate pills while waiting — but connection stays warm always
       if (!waitingForResponseRef.current) return
@@ -715,8 +756,12 @@ export function ChatScreen({
         // Ignore malformed activity events.
       }
     }
+    events.addEventListener('connected', onConnected)
+    events.addEventListener('hermes_turn_archived', onHermesTurnArchived)
     events.addEventListener('activity', onActivity)
     return () => {
+      events.removeEventListener('connected', onConnected)
+      events.removeEventListener('hermes_turn_archived', onHermesTurnArchived)
       events.removeEventListener('activity', onActivity)
       events.close()
     }
@@ -1433,6 +1478,76 @@ export function ChatScreen({
         needsState: true,
       })
     }
+  }
+
+  hermesEventsCallbackRef.current = {
+    onTurnArchived(payload) {
+      const sid = resolvedSessionKey || sessionKeyForHistory || ''
+      if (!sid || sid === 'new' || sid === 'main') return
+      const eventSessionKey =
+        typeof payload.sessionKey === 'string' ? payload.sessionKey : ''
+      const eventRunId =
+        typeof payload.runId === 'string' ? payload.runId : undefined
+      const detached = payload.detached === true
+      const snap = hermesEngineRuntime.engine.getSnapshot()
+      const projected =
+        hermesEngineRuntime.coordinator.project(
+          hermesEngineRuntime.projectSnapshot(snap),
+        ).sessionMessagesById[sid] ?? selectSessionMessages(snap, sid)
+      const existingMessageIds = new Set<string>()
+      for (const message of projected) {
+        if (message.messageId) existingMessageIds.add(message.messageId)
+      }
+      if (
+        !shouldReconcileOnHermesTurnArchived({
+          isPortableMode,
+          activeSessionKey: sid,
+          eventSessionKey,
+          detached,
+          localIsStreaming: localIsStreamingRef.current,
+          turnBusy: hermesEngineChat.turnBusy,
+          hasRememberedOpenTurn: getRememberedOpenTurn(sid) !== null,
+          eventRunId,
+          existingMessageIds,
+        })
+      ) {
+        return
+      }
+      const latestVersion =
+        typeof payload.latestVersion === 'number' &&
+        Number.isFinite(payload.latestVersion) &&
+        payload.latestVersion > 0
+          ? Math.trunc(payload.latestVersion)
+          : 0
+      clearRememberedOpenTurn(sid)
+      useChatStore.getState().clearStreamingSession(sid)
+      hermesEngineRuntime.ensureSessionHydrated(sid)
+      hermesEngineRuntime.requestSessionReconcile(sid, {
+        authoritativeMessages: true,
+        ...(latestVersion > 0 ? { requiredHistoryRevision: latestVersion } : {}),
+        needsMessages: true,
+        needsState: true,
+      })
+    },
+    onReconnect() {
+      const sid = resolvedSessionKey || sessionKeyForHistory || ''
+      if (
+        !shouldReconcileOnHermesEventsReconnect({
+          isPortableMode,
+          activeSessionKey: sid,
+          localIsStreaming: localIsStreamingRef.current,
+          turnBusy: hermesEngineChat.turnBusy,
+          hasRememberedOpenTurn: getRememberedOpenTurn(sid) !== null,
+        })
+      ) {
+        return
+      }
+      hermesEngineRuntime.ensureSessionHydrated(sid)
+      hermesEngineRuntime.requestSessionReconcile(sid, {
+        needsMessages: true,
+        needsState: true,
+      })
+    },
   }
 
   useAutoSessionTitle({
